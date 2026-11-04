@@ -217,6 +217,7 @@ tests := tst-iovcnt-guard.so tst-pthread.so misc-ramdisk.so tst-vblk.so tst-blk-
 	tst-fork-timer-park-stress.so \
 	tst-fork-urandom.so \
 	tst-fork-concfork-objlist.so \
+	tst-fork-lock-noalloc.so \
 	tst-fork-itimer.so \
 	tst-reaper-unblocked.so \
 	tst-fork-wait-teardown.so \
@@ -289,6 +290,7 @@ internal-api-tests += tst-tlb-flush-kernel-thread.so
 tests += tst-namespace-reuse.so
 tests += lib-namespace-reuse.so
 internal-api-tests += tst-namespace-reuse.so
+internal-api-tests += tst-fork-lock-noalloc.so
 internal-api-tests += tst-reaper-unblocked.so
 
 ifeq ($(arch),x64)
