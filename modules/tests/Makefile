@@ -393,6 +393,7 @@ tests += tst-pagecache-ptes.so
 internal-api-tests += tst-pagecache-ptes.so
 tests += tst-fork-pthread-self.so
 tests += tst-fork-nested.so
+tests += tst-fork-shared-ro.so
 
 # tst-pmu calls the kernel's x64 PMU readout, which only conf_pmu=1 builds.
 ifeq ($(arch),x64)
