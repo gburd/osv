@@ -159,6 +159,7 @@ ext-only-tests += tst-ext-concurrent-io.so
 ext-only-tests += tst-ext-rename-full.so
 ext-only-tests += tst-ext-second-mount.so
 ext-only-tests += misc-ext4-bench.so
+ext-only-tests += tst-ext4-lifecycle.so
 
 specific-fs-tests := $($(fs_type)-only-tests)
 
