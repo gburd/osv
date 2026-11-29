@@ -660,7 +660,7 @@ sys_rmdir(char *path)
 		error = ENOTDIR;
 		goto out_unlock;
 	}
-	if (vp->v_flags & VROOT || vp->v_refcnt >= 2) {
+	if (vp->v_flags & VROOT) {
 		error = EBUSY;
 		goto out_unlock;
 	}
@@ -1551,13 +1551,16 @@ sys_utimensat(int dirfd, const char *pathname, const struct timespec times[2], i
         error = EROFS;
     } else {
         if (vn_access(dp->d_vnode, VWRITE)) {
+            drele(dp);
             return EACCES;
         }
 	    if (times &&
                (times[0].tv_nsec != UTIME_NOW || times[1].tv_nsec != UTIME_NOW) &&
                (times[0].tv_nsec != UTIME_OMIT || times[1].tv_nsec != UTIME_OMIT) &&
-	       (!(dp->d_vnode->v_mode & ~VAPPEND)))
+	       (!(dp->d_vnode->v_mode & ~VAPPEND))) {
+	        drele(dp);
 	        return EPERM;
+	    }
         error = vn_settimes(dp->d_vnode, timespec_times);
     }
 
