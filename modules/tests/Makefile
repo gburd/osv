@@ -132,6 +132,7 @@ zfs-openzfs-only-tests += tst-zfs-nested-umount.so
 zfs-openzfs-only-tests += tst-zfs-recordsize-mount.so
 zfs-openzfs-only-tests += tst-zfs-unlink-space.so
 zfs-openzfs-only-tests += tst-zfs-unlinked-readonly.so
+zfs-openzfs-only-tests += tst-zfs-umount-busy.so
 
 # OpenZFS user-space libraries needed by the dlopen("libzfs.so") tests above.
 # libsolaris.so is already resident as the mounted fs driver, so only these six.
@@ -149,6 +150,7 @@ zfs-only-tests += misc-zfs-arc-probe.so
 ext-only-tests := tst-readdir.so tst-concurrent-read.so tst-fs-link.so
 ext-only-tests += tst-ext-readlink.so
 ext-only-tests += tst-ext4-rw.so
+ext-only-tests += tst-ext-concurrent-io.so
 
 specific-fs-tests := $($(fs_type)-only-tests)
 
@@ -165,6 +167,7 @@ tests := tst-iovcnt-guard.so tst-pthread.so misc-ramdisk.so tst-vblk.so tst-blk-
 	tst-splice.so \
 	tst-fs-syscalls.so \
 	tst-vfs-mount-pins.so \
+	tst-mmap-private-race.so \
 	tst-prctl.so \
 	tst-mmap-file-cow.so \
 	tst-membarrier.so \
@@ -185,7 +188,7 @@ tests := tst-iovcnt-guard.so tst-pthread.so misc-ramdisk.so tst-vblk.so tst-blk-
 	tst-nway-merger.so tst-memmove.so tst-pthread-clock.so misc-procfs.so \
 	tst-chdir.so tst-chmod.so tst-hello.so misc-concurrent-io.so \
 	tst-concurrent-init.so tst-ring-spsc-wraparound.so tst-shm.so tst-shm-consistency.so tst-shm-stale-id.so \
-	tst-concurrent-init.so tst-ring-spsc-wraparound.so tst-setsid.so tst-shm.so tst-shm-consistency.so \
+	tst-setsid.so \
 	tst-shm-nattch.so \
 	tst-io_uring.so \
 	tst-align.so tst-cxxlocale.so misc-tcp-close-without-reading.so \
@@ -242,6 +245,7 @@ internal-api-tests += tst-x64-unhandled-vector.so
 tests += tst-mmx-fpu.so tst-tls-desc.so tst-tls-pie-desc.so libtls_desc.so
 tests += tst-tls-pie-dlopen-desc.so tst-tls-pie-dlopen-desc-needed.so libtls_desc_user.so
 tests += tst-tls-dlopen-gd.so libtls_gd.so libtls_gd_user.so
+tests += tst-swapcontext.so
 endif
 tests += tst-stdout-unbuffered.so
 
@@ -259,6 +263,7 @@ tests += tst-blk-all-devices.so
 tests += tst-numa.so
 tests += tst-pthread-cleanup.so
 tests += tst-random-flush.so
+tests += tst-ramfs-rename.so
 tests += tst-dentry-rename-child.so
 tests += misc-tcp-syncache-flood.so
 tests += tst-umount-vget.so
@@ -266,6 +271,7 @@ tests += tst-signalfd.so
 tests += tst-locale-builtin.so
 tests += tst-locale-ctype.so
 tests += misc-ctype-dump.so
+tests += tst-mmap-cow.so
 internal-api-tests += tst-random-flush.so
 tests += tst-umount-release.so
 internal-api-tests += tst-umount-release.so
