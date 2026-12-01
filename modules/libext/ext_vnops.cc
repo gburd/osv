@@ -68,14 +68,17 @@ void free_contiguous_aligned(void* p);
 #define ext_debug(...)
 #endif
 
-// Mark an inode as deleted with a non-zero deletion time before it is freed, so
-// Linux e2fsck does not flag "deleted inode has zero dtime".  lwext4's own
-// delete path uses ext4_inode_set_del_time(inode, -1L), but that symbol is not
-// exported from liblwext4.so, so set the field directly.  0xffffffff is
-// byte-order invariant, so no to_le32() is needed.
+// Mark an inode as deleted before it is freed: a non-zero deletion time, so
+// Linux e2fsck does not flag "deleted inode has zero dtime", and no links, so
+// it does not take a freed directory, whose link count never drops below 2,
+// for one still in use. lwext4's own ext4_dir_rm() does the same, with
+// ext4_inode_set_del_time(inode, -1L), but that symbol is not exported from
+// liblwext4.so, so set the field directly. 0xffffffff is byte-order invariant,
+// so no to_le32() is needed.
 static inline void ext_mark_inode_deleted(struct ext4_inode *inode)
 {
     inode->deletion_time = 0xffffffff;
+    ext4_inode_set_links_cnt(inode, 0);
 }
 
 //Simple RAII struct to automate release of i-node reference
@@ -1101,6 +1104,12 @@ ext_dir_remove_entry(struct vnode *dvp, struct vnode *vp, char *name)
         return r;
     }
 
+    // A directory's ".." entry was a link to the parent (see ext_dir_link()).
+    if (inode_type == EXT4_INODE_MODE_DIRECTORY) {
+        ext4_fs_inode_links_count_dec(&parent._ref);
+        parent._ref.dirty = true;
+    }
+
     // Don't free the inode, or a file's data, until its vnode is released
     // (ext_inactive()). A file removed while open must keep its data until
     // it is closed. And while any vnode for the inode exists, a new file must
@@ -1152,14 +1161,12 @@ ext_rename(struct vnode *sdvp, struct vnode *svp, char *snm,
 
     int r = EOK;
     if (tvp) {
-        // Remove destination file, first ... if exists
+        // Remove the file or empty directory that the rename replaces, as
+        // unlink() or rmdir() would: drop its link count, and free its inode
+        // and blocks when its vnode is released (ext_inactive()), not now,
+        // in case it is still open.
         ext_debug("rename removing %s from the target directory\n", tnm);
-        auto_inode_ref target_dir(fs, tdvp->v_ino);
-        if (target_dir._r != EOK) {
-            return target_dir._r;
-        }
-        /* Remove entry from target directory */
-        r = ext4_dir_remove_entry(&target_dir._ref, tnm, strlen(tnm));
+        r = ext_dir_remove_entry(tdvp, tvp, tnm);
         if (r != EOK) {
             return r;
         }
@@ -1225,8 +1232,14 @@ ext_rename(struct vnode *sdvp, struct vnode *svp, char *snm,
 #endif
         }
 
-        ext4_fs_inode_links_count_inc(&dest_dir._ref);
-        dest_dir._ref.dirty = true;
+        // The directory's ".." link moves from the old parent to the new
+        // one. Within the same directory, the parent's link count stays.
+        if (sdvp != tdvp) {
+            ext4_fs_inode_links_count_inc(&dest_dir._ref);
+            dest_dir._ref.dirty = true;
+            ext4_fs_inode_links_count_dec(&src_dir._ref);
+            src_dir._ref.dirty = true;
+        }
     }
 
     /* Remove old entry from the source directory */
