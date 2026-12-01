@@ -51,10 +51,14 @@ upstream/lwext4/.patched: $(lwext4_patches) | upstream/lwext4/.git
 	for p in $(lwext4_patches); do patch -p1 --forward < $$p || exit 1; done && \
 	touch .patched
 
+# lwext4's CMakeLists.txt asks for cmake_minimum_required(VERSION 3.4), and
+# CMake 4 refuses to configure projects that claim compatibility with
+# anything older than 3.5. CMAKE_POLICY_VERSION_MINIMUM lets it configure
+# anyway; older CMake versions at most warn that the variable is unused.
 upstream/lwext4/build_lib_only/src/liblwext4.so: upstream/lwext4/.patched
 	cd $(module-dir)/upstream/lwext4 && \
 	rm -R -f build_lib_only && mkdir build_lib_only && \
-	cd build_lib_only && cmake $(COMMON_DEFINITIONS) -DLIB_ONLY=TRUE -DLWEXT4_BUILD_SHARED_LIB=ON .. && make
+	cd build_lib_only && cmake $(COMMON_DEFINITIONS) -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DLIB_ONLY=TRUE -DLWEXT4_BUILD_SHARED_LIB=ON .. && make
 
 clean:
 	cd $(module-dir) && rm -rf upstream
