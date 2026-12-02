@@ -1438,6 +1438,43 @@ program::program(void* addr)
     initialize_libvdso();
 }
 
+program::~program()
+{
+    // The core object first: its destructor takes its entry out of the dtv
+    // list, which must still exist.  (A namespace's vdso object is the base
+    // program's.)  Then the lists, which the rcu_ptr members do not free.
+    _core.reset();
+    _libvdso.reset();
+    osv::rcu_dispose(_modules_rcu.read_by_owner());
+    osv::rcu_dispose(_module_index_list_rcu.read_by_owner());
+}
+
+bool program::idle()
+{
+    // remove_object() runs under _mutex, so once we hold it no unload of this
+    // program is still in progress.
+    SCOPE_LOCK(_mutex);
+    // dlopen() of a library the kernel supplies (libc.so.6, for one) returns
+    // the core object itself, so a handle can hold it after every loaded
+    // object is gone.
+    if (_core.use_count() > 1) {
+        return false;
+    }
+    WITH_LOCK(_modules_delete_mutex) {
+        if (!_modules_to_delete.empty()) {
+            return false;
+        }
+    }
+    SCOPE_LOCK(_module_index_list_mutex);
+    auto list = _module_index_list_rcu.read_by_owner();
+    for (auto obj : *list) {
+        if (obj && obj != _core.get()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void program::initialize_libvdso()
 {
     if (!s_program) {
@@ -1618,6 +1655,14 @@ void program::init_library(int argc, char** argv)
         for (unsigned i = 0; i < size; i++) {
             loaded_objects[i]->set_visibility(Public);
         }
+        _loaded_objects_stack.pop();
+    }
+}
+
+void program::discard_delayed_init()
+{
+    SCOPE_LOCK(_mutex);
+    while (!_loaded_objects_stack.empty()) {
         _loaded_objects_stack.pop();
     }
 }
