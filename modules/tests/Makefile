@@ -490,6 +490,7 @@ $(locale-test-stamp): $(src)/scripts/locale-oracle/make-test-locales.sh \
 		$(src)/scripts/locale-oracle/messages/mk-cats.sh
 	$(call quiet, sh $< $(locale-test-data) && touch $@, LOCALEDEF tests/locale-data)
 endif
+tests += tst-elf-reuse-address.so libelf_big_bss.so
 
 # Tests with special compilation parameters needed...
 $(out)/tests/tst-mmap.so: COMMON += -Wl,-z,now
