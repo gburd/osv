@@ -164,6 +164,17 @@ protected:
             return 0;
         }
         int operator()(mmu::hw_ptep<0>& ptep) {
+            // Only forget the mapping if it is the one being removed. A COW
+            // write fault calls remove_read_mapping() for a pte which may not
+            // map this page at all - e.g., when another mapping of the same
+            // file page (such as an ELF code segment sharing its last page
+            // with the data segment) has it mapped. Clearing that other
+            // mapping's record here would let the page be dropped from the
+            // cache - and freed, for a page the cache owns - while still
+            // mapped.
+            if (!(ptep == _ptep)) {
+                return 1;
+            }
             _ptes = nullptr;
             return 0;
         }
@@ -816,12 +827,26 @@ static void insert(cached_page_write* cp) {
 
 #define IS_ZFS(st_dev) ((st_dev & (0xffULL<<56)) == ZFS_ID)
 
+// Whether another thread has already resolved a fault on ptep: it found the
+// pte empty (or, for a write, read-only), like the faulting thread, and got
+// write_lock first. Overwriting its pte would lose a private copy that it may
+// already have written to.
+static bool fault_resolved(mmu::hw_ptep<0> ptep, bool write)
+{
+    auto pte = ptep.read();
+    return !pte.empty() && (!write || pte.writable());
+}
+
 bool get(vfs_file* fp, off_t offset, mmu::hw_ptep<0> ptep, mmu::pt_element<0> pte, bool write, bool shared)
 {
     struct stat st;
     fp->stat(&st);
     hashkey key {st.st_dev, st.st_ino, offset};
     SCOPE_LOCK(write_lock);
+    if (fault_resolved(ptep, write)) {
+        // returning false makes the faulting thread retry the access
+        return false;
+    }
     cached_page_write* wcp = find_in_cache(write_cache, key);
 
     if (write) {
@@ -889,6 +914,10 @@ bool get(vfs_file* fp, off_t offset, mmu::hw_ptep<0> ptep, mmu::pt_element<0> pt
                     readahead_if_sequential(fp, key);
             }
 
+            // we dropped write lock, so another thread may have resolved the fault
+            if (fault_resolved(ptep, write)) {
+                return false;
+            }
             // we dropped write lock, need to re-check write cache again
             wcp = find_in_cache(write_cache, key);
             if (wcp) {

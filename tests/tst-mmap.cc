@@ -18,9 +18,13 @@
 #include <string.h>
 
 #include <iostream>
+#include <string>
 #include <cassert>
 #include <cstdlib>
+#include <cstdio>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 int main(int argc, char **argv)
@@ -195,6 +199,57 @@ int main(int argc, char **argv)
     memset(buf, 'x', 4096*4);
     assert(msync(buf, 4096*4, MS_SYNC) == 0);
     assert(msync(buf, 4096*4, MS_ASYNC) == 0);
+
+    // Test that a shared-memory object can also be mapped with PROT_EXEC,
+    // and that /proc/self/maps lists its mappings. Having no dentry, the
+    // file used to crash both: the PROT_EXEC check looked up the mount of
+    // its dentry, and /proc/self/maps printed the dentry's path.
+    void *xbuf = mmap(NULL, 4096, PROT_READ|PROT_EXEC, MAP_SHARED, shm_fd, 0);
+    assert(xbuf != MAP_FAILED);
+    int maps_fd = open("/proc/self/maps", O_RDONLY);
+    assert(maps_fd >= 0);
+    std::string maps;
+    char maps_buf[4096];
+    ssize_t maps_n;
+    while ((maps_n = read(maps_fd, maps_buf, sizeof(maps_buf))) > 0) {
+        maps.append(maps_buf, maps_n);
+    }
+    assert(maps_n == 0);
+    close(maps_fd);
+    char xbuf_range[64];
+    snprintf(xbuf_range, sizeof(xbuf_range), "%lx-%lx r-x",
+             (unsigned long)xbuf, (unsigned long)xbuf + 4096);
+    assert(maps.find(xbuf_range) != std::string::npos);
+
+    // Test that fstat() of a shared-memory object describes a regular file,
+    // and that /proc/self/maps shows its shared mappings with "s" (not "p")
+    // and with the device and inode that fstat() returns. stat() used to
+    // fill only st_size, leaving the rest of the struct as it was.
+    struct stat shm_st;
+    memset(&shm_st, 0xff, sizeof(shm_st));
+    assert(fstat(shm_fd, &shm_st) == 0);
+    assert(S_ISREG(shm_st.st_mode));
+    assert(shm_st.st_size == 4096*4);
+    char line[128];
+    snprintf(line, sizeof(line), "%lx-%lx r-xs 00000000 %02x:%02x %lu ",
+             (unsigned long)xbuf, (unsigned long)xbuf + 4096,
+             major(shm_st.st_dev), minor(shm_st.st_dev), (unsigned long)shm_st.st_ino);
+    assert(maps.find(line) != std::string::npos);
+    snprintf(line, sizeof(line), "%lx-%lx rw-s 00000000 %02x:%02x %lu ",
+             (unsigned long)buf, (unsigned long)buf + 4096*4,
+             major(shm_st.st_dev), minor(shm_st.st_dev), (unsigned long)shm_st.st_ino);
+    assert(maps.find(line) != std::string::npos);
+    assert(munmap(xbuf, 4096) == 0);
+
+    // Test that two shared-memory objects have different inode numbers.
+    int shm_fd2 = shm_open("/tst-mmap-msync2", O_CREAT | O_RDWR, 0600);
+    assert(shm_fd2 >= 0);
+    struct stat shm_st2;
+    assert(fstat(shm_fd2, &shm_st2) == 0);
+    assert(shm_st2.st_dev != shm_st.st_dev || shm_st2.st_ino != shm_st.st_ino);
+    close(shm_fd2);
+    shm_unlink("/tst-mmap-msync2");
+
     assert(munmap(buf, 4096*4) == 0);
     close(shm_fd);
     shm_unlink("/tst-mmap-msync");

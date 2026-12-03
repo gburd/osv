@@ -372,6 +372,9 @@ endif
 ifeq ($(arch),x64)
 INCLUDES += -isystem external/$(arch)/acpica/source/include
 endif
+ifeq ($(arch)-$(conf_drivers_acpi),aarch64-1)
+INCLUDES += -isystem external/$(arch)/acpica/source/include
+endif
 
 ifeq ($(arch),aarch64)
 libfdt_base = external/$(arch)/libfdt
@@ -629,8 +632,40 @@ include $(libfdt_base)/Makefile.libfdt
 libfdt-source := $(patsubst %.c, $(libfdt_base)/%.c, $(LIBFDT_SRCS))
 libfdt = $(patsubst %.c, %.o, $(libfdt-source))
 
-$(out)/preboot.elf: arch/$(arch)/preboot.ld $(out)/arch/$(arch)/preboot.o
-	$(call quiet, $(LD) -o $@ -T $^, LD $@)
+# ACPICA, for the PCI host bridge description (_CRS, _PRT) that UEFI firmware
+# leaves in the DSDT.  The x86 copy is too old to know aarch64 is a 64-bit
+# target, so aarch64 carries a current ACPICA of its own.
+ifeq ($(conf_drivers_acpi),1)
+ifeq (,$(wildcard external/$(arch)/acpica/source))
+    $(error Missing external/$(arch)/acpica/ directory. Please run "git submodule update --init external/$(arch)/acpica")
+endif
+acpi-defines = -DACPI_USE_LOCAL_CACHE
+# Not built: the AML debugger, the disassembler and the resource dumper
+# (used only by the debugger), which current ACPICA no longer compiles out
+# with #ifdef; and utprint.c/utclib.c, ACPICA's own printf and C library for
+# hosts without one, which would clash with libc.
+acpi-source := $(shell find external/$(arch)/acpica/source/components -type f -name '*.c' \
+	-not -path '*/debugger/*' -not -path '*/disassembler/*' -not -name rsdump.c \
+	-not -name utprint.c -not -name utclib.c)
+acpi = $(patsubst %.c, %.o, $(acpi-source))
+$(acpi:%=$(out)/%): CFLAGS += -fno-strict-aliasing -Wno-stringop-truncation
+endif
+
+# The UEFI stub (arch/aarch64/efi-stub.c): freestanding and position
+# independent with no dynamic relocations, since the PE header declares none.
+# -fno-jump-tables keeps switch statements from needing address tables.
+efi-stub-flags = -ffreestanding -fno-stack-protector -fno-builtin -fpie \
+	-fno-asynchronous-unwind-tables -fno-unwind-tables -fno-jump-tables \
+	-fno-common -Os -Wall -Wextra -Werror -mgeneral-regs-only
+
+$(out)/arch/$(arch)/efi-stub.o: arch/$(arch)/efi-stub.c
+	$(makedir)
+	$(call quiet, $(CC) $(efi-stub-flags) -c -o $@ $<, CC arch/$(arch)/efi-stub.c)
+
+$(out)/preboot.elf: arch/$(arch)/preboot.ld $(out)/arch/$(arch)/preboot.o \
+		$(out)/arch/$(arch)/efi-stub.o
+	$(call quiet, $(LD) -o $@ -T $(filter %.ld, $^) $(filter %.o, $^), LD $@)
+	$(call very-quiet, CROSS_PREFIX=$(CROSS_PREFIX) scripts/check-efi-stub.sh $@ $(out)/arch/$(arch)/efi-stub.o)
 
 $(out)/preboot.bin: $(out)/preboot.elf
 	$(call quiet, $(OBJCOPY) -O binary $^ $@, OBJCOPY $@)
@@ -947,6 +982,9 @@ endif
 endif # x64
 
 ifeq ($(arch),aarch64)
+ifeq ($(conf_drivers_acpi),1)
+drivers += drivers/acpi.o
+endif
 drivers += drivers/mmio-isa-serial.o
 drivers += drivers/pl011.o
 drivers += drivers/pl031.o
@@ -1039,6 +1077,9 @@ objects += arch/$(arch)/memmove.o
 endif
 objects += arch/$(arch)/sched.o
 objects += $(libfdt)
+ifeq ($(conf_drivers_acpi),1)
+objects += $(acpi)
+endif
 endif
 
 ifeq ($(arch),x64)

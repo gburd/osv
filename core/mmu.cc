@@ -2176,8 +2176,10 @@ int file_vma::validate_perm(unsigned perm)
         }
     }
     // fail if prot asks for PROT_EXEC and the underlying FS was
-    // mounted no-exec.
-    if (perm & perm_exec && (_file->f_dentry->d_mount->m_flags & MNT_NOEXEC)) {
+    // mounted no-exec. A file that isn't in a filesystem (a shared-memory
+    // object, an io_uring ring) has no dentry, and no mount to check.
+    if (perm & perm_exec && _file->f_dentry &&
+        (_file->f_dentry->d_mount->m_flags & MNT_NOEXEC)) {
         return EPERM;
     }
     return 0;
@@ -2238,10 +2240,19 @@ bool shm_file::put_page(void *addr, uintptr_t offset, hw_ptep<1> ptep) {
     return false;
 }
 
-shm_file::shm_file(size_t size, int flags) : special_file(flags, DTYPE_UNSPEC), _size(size) {}
+// Give each shared-memory object its own inode number, so that two
+// objects don't look like the same file to code that compares st_dev and
+// st_ino (and in /proc/self/maps).
+static std::atomic<ino_t> shm_next_ino{1};
+
+shm_file::shm_file(size_t size, int flags)
+    : special_file(flags, DTYPE_UNSPEC), _size(size), _ino(shm_next_ino++) {}
 
 int shm_file::stat(struct stat* buf)
 {
+    memset(buf, 0, sizeof(*buf));
+    buf->st_mode = S_IFREG;
+    buf->st_ino = _ino;
     buf->st_size = _size;
     return 0;
 }
@@ -2382,13 +2393,16 @@ std::string procfs_maps()
             char read    = vma.perm() & perm_read  ? 'r' : '-';
             char write   = vma.perm() & perm_write ? 'w' : '-';
             char execute = vma.perm() & perm_exec  ? 'x' : '-';
-            char priv    = 'p';
+            char priv    = vma.flags() & mmap_shared ? 's' : 'p';
             output += osv::sprintf("%lx-%lx %c%c%c%c ", vma.start(), vma.end(), read, write, execute, priv);
             if (vma.flags() & mmap_file) {
                 const file_vma &f_vma = static_cast<file_vma&>(vma);
                 unsigned dev_id_major = major(f_vma.file_dev_id());
                 unsigned dev_id_minor = minor(f_vma.file_dev_id());
-                output += osv::sprintf("%08x %02x:%02x %ld %s\n", f_vma.offset(), dev_id_major, dev_id_minor, f_vma.file_inode(), f_vma.file()->f_dentry->d_path);
+                // A file that isn't in a filesystem (a shared-memory
+                // object, an io_uring ring) has no dentry, so no path.
+                auto dentry = f_vma.file()->f_dentry.get();
+                output += osv::sprintf("%08x %02x:%02x %ld %s\n", f_vma.offset(), dev_id_major, dev_id_minor, f_vma.file_inode(), dentry ? dentry->d_path : "");
             } else {
                 output += osv::sprintf("00000000 00:00 0\n");
             }
