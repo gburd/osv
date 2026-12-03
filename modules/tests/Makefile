@@ -160,6 +160,7 @@ ext-only-tests := tst-readdir.so tst-concurrent-read.so tst-fs-link.so
 ext-only-tests += tst-ext-readlink.so
 ext-only-tests += tst-ext4-rw.so
 ext-only-tests += tst-ext-concurrent-io.so
+ext-only-tests += tst-ext-rename-full.so
 
 specific-fs-tests := $($(fs_type)-only-tests)
 
@@ -240,7 +241,7 @@ tests := tst-iovcnt-guard.so tst-pthread.so misc-ramdisk.so tst-vblk.so tst-blk-
 	tst-zfs-mount.so tst-regex.so tst-tcp-siocoutq.so \
 	tst-select-timeout.so tst-faccessat.so \
 	tst-fstatat.so misc-reboot.so tst-fcntl.so payload-namespace.so \
-	tst-namespace.so tst-without-namespace.so payload-env.so \
+	tst-namespace.so tst-namespace-reuse.so tst-without-namespace.so payload-env.so \
 	payload-merge-env.so misc-execve.so misc-execve-payload.so misc-mutex2.so \
 	tst-pthread-setcancelstate.so tst-pin.so tst-run.so \
 	tst-pthread-affinity-inherit.so tst-sem-timed-wait.so \
@@ -273,7 +274,7 @@ internal-api-tests := tst-app.so tst-async.so tst-dns-decname.so tst-bsd-evh.so 
 	tst-bsd-kthread.so tst-bsd-taskqueue.so tst-bsd-tcp1-zrcv.so \
 	tst-bsd-tcp1-zsnd.so tst-bsd-tcp1-zsndrcv.so tst-clock.so \
 	tst-condvar.so tst-dax.so tst-fpu.so tst-fs-link.so tst-hub.so \
-	tst-huge.so tst-mmap.so tst-namespace.so tst-pin.so tst-preempt.so \
+	tst-huge.so tst-mmap.so tst-namespace.so tst-namespace-reuse.so tst-pin.so tst-preempt.so \
 	tst-rcu-hashtable.so tst-rcu-list.so tst-run.so tst-sampler.so \
 	tst-sem-timed-wait.so tst-small-malloc.so tst-solaris-taskq.so \
 	tst-threadcomplete.so tst-tracepoint.so tst-unordered-ring-mpsc.so \
@@ -300,6 +301,7 @@ tests += tst-ramfs-unlink-race.so
 tests += tst-rlimit.so
 tests += misc-nvme-sq-full.so
 tests += tst-rename-deadlock.so
+tests += tst-at-deadlock.so
 tests += tst-unlink-race.so
 tests += tst-close-range.so
 tests += tst-blk-all-devices.so
@@ -307,6 +309,7 @@ tests += tst-numa.so
 tests += tst-pthread-cleanup.so
 tests += tst-random-flush.so
 tests += tst-ramfs-rename.so
+tests += tst-rename-links.so
 tests += tst-dentry-rename-child.so
 tests += misc-tcp-syncache-flood.so
 tests += tst-umount-vget.so
@@ -384,6 +387,9 @@ endif
 tests += tst-random-vfs.so
 internal-api-tests += tst-random-flush.so
 internal-api-tests += tst-random-vfs.so
+tests += tst-random-seed.so
+internal-api-tests += tst-random-seed.so
+tests += tst-elf-reuse-address.so libelf_big_bss.so
 
 # Tests with special compilation parameters needed...
 $(out)/tests/tst-mmap.so: COMMON += -Wl,-z,now
