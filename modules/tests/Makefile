@@ -160,6 +160,7 @@ ext-only-tests := tst-readdir.so tst-concurrent-read.so tst-fs-link.so
 ext-only-tests += tst-ext-readlink.so
 ext-only-tests += tst-ext4-rw.so
 ext-only-tests += tst-ext-concurrent-io.so
+ext-only-tests += tst-ext-rename-full.so
 
 specific-fs-tests := $($(fs_type)-only-tests)
 
@@ -300,6 +301,7 @@ tests += tst-ramfs-unlink-race.so
 tests += tst-rlimit.so
 tests += misc-nvme-sq-full.so
 tests += tst-rename-deadlock.so
+tests += tst-at-deadlock.so
 tests += tst-unlink-race.so
 tests += tst-close-range.so
 tests += tst-blk-all-devices.so
@@ -307,6 +309,7 @@ tests += tst-numa.so
 tests += tst-pthread-cleanup.so
 tests += tst-random-flush.so
 tests += tst-ramfs-rename.so
+tests += tst-rename-links.so
 tests += tst-dentry-rename-child.so
 tests += misc-tcp-syncache-flood.so
 tests += tst-umount-vget.so
@@ -384,6 +387,9 @@ endif
 tests += tst-random-vfs.so
 internal-api-tests += tst-random-flush.so
 internal-api-tests += tst-random-vfs.so
+tests += tst-random-seed.so
+internal-api-tests += tst-random-seed.so
+tests += tst-pin-storm.so
 
 # Tests with special compilation parameters needed...
 $(out)/tests/tst-mmap.so: COMMON += -Wl,-z,now
