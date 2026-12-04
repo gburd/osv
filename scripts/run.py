@@ -153,6 +153,11 @@ def start_osv_qemu(options):
         if options.hypervisor == 'qemu':
             args += ["-machine", "gic-version=%s" % options.gic_version, "-cpu", "cortex-a57"]
         args += ["-machine", "virt"]
+        if options.uefi:
+            # The firmware loads -kernel through fw_cfg and starts it as an
+            # EFI application, with -append as its load options, and the
+            # machine is described by ACPI instead of a device tree.
+            args += ["-machine", "acpi=on", "-bios", options.uefi]
 
     if options.hypervisor == 'qemu_microvm' and options.arch != 'aarch64':
         args += [
@@ -262,7 +267,7 @@ def start_osv_qemu(options):
     if int(options.nics) == 0:
          args += ["-nic", "none"]
 
-    if options.hypervisor != 'qemu_microvm':
+    if options.hypervisor != 'qemu_microvm' and not options.no_rng:
         args += ["-device", "virtio-rng-pci%s" % options.virtio_device_suffix]
 
     if options.virtio_balloon:
@@ -272,7 +277,10 @@ def start_osv_qemu(options):
         if options.arch == 'aarch64':
             args += ["-enable-kvm", "-cpu", "host", "-machine", "gic-version=max"]
         else:
-            args += ["-enable-kvm", "-cpu", "host,+x2apic"]
+            cpu = "host,+x2apic"
+            if options.no_rng:
+                cpu += ",-rdrand,-rdseed"
+            args += ["-enable-kvm", "-cpu", cpu]
     elif options.hypervisor == "none" or options.hypervisor == "qemu":
         pass
 
@@ -639,6 +647,9 @@ if __name__ == "__main__":
                         help="specify virtio version: legacy, transitional or modern")
     parser.add_argument("--virtio-balloon", action="store_true",
                         help="attach a virtio-balloon device so the host can inflate/deflate guest memory")
+    parser.add_argument("--no-rng", action="store_true",
+                        help="attach no virtio-rng device and, on x86 with KVM, hide RDRAND and RDSEED "
+                        "from the guest CPU; an aarch64 -cpu host guest keeps the host's RNDR, if any")
     parser.add_argument("--arch", action="store", choices=["x86_64","aarch64"], default=host_arch,
                         help="specify QEMU architecture: x86_64, aarch64")
     parser.add_argument("--virtio-fs-tag", action="store",
@@ -657,6 +668,8 @@ if __name__ == "__main__":
                         help="Path to an optional disk image that should be attached to the instance as NVMe device")
     parser.add_argument("--pass-pci", action="store",
                         help="passthrough a pci device in given slot if bound to vfio driver")
+    parser.add_argument("--uefi", action="store", nargs="?", const="/usr/share/edk2/aarch64/QEMU_EFI.silent.fd",
+                        help="boot aarch64 through this UEFI firmware (default: %(const)s), with ACPI")
     parser.add_argument("--gic-version", action="store", default="max",
                         help="specify GIC version (only applicable on aarch64)")
     parser.add_argument("--virtio-blk-queues", action="store", type=int, default=1,

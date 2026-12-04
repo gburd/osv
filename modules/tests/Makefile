@@ -75,6 +75,14 @@ $(out)/tests/tst-reloc.so: $(src)/tests/tst-reloc.c
 
 $(out)/tests/lib-circular-reloc1.so: $(src)/tests/lib-circular-reloc1.cc
 $(out)/tests/lib-circular-reloc2.so: $(src)/tests/lib-circular-reloc2.cc
+
+# tst-fork-vislookup is LINKED against libforksym.so so its forksym_fn_* calls
+# go through the executable PLT (lazy resolve in a forked child).
+$(out)/tests/tst-fork-vislookup.so: \
+		$(out)/tests/tst-fork-vislookup.o \
+		$(out)/tests/libforksym.so
+	$(call quiet, cd $(out); $(CXX) $(CXXFLAGS) $(LDFLAGS) -shared -o $@ tests/tst-fork-vislookup.o $(LIBS) tests/libforksym.so, LD tests/tst-fork-vislookup.so)
+
 $(out)/tests/tst-elf-circular-reloc.so: \
 		$(out)/tests/tst-elf-circular-reloc.o \
 		$(out)/tests/lib-circular-reloc1.so \
@@ -118,7 +126,8 @@ rofs-only-tests := rofs/tst-chdir.so rofs/tst-symlink.so rofs/tst-readdir.so \
 conf_zfs ?= bsd
 
 zfs-only-tests := tst-readdir.so tst-fallocate.so tst-fs-link.so \
-	tst-concurrent-read.so tst-solaris-taskq.so tst-zfs-crucible-stress.so
+	tst-concurrent-read.so tst-solaris-taskq.so tst-zfs-crucible-stress.so \
+	tst-fork-zfs-write.so
 
 # ZFS tests that drive the OpenZFS userspace C API (libzfs / libzfs_core) via
 # dlopen("libzfs.so").  Those libraries are only built in conf_zfs=openzfs; in
@@ -151,6 +160,7 @@ ext-only-tests := tst-readdir.so tst-concurrent-read.so tst-fs-link.so
 ext-only-tests += tst-ext-readlink.so
 ext-only-tests += tst-ext4-rw.so
 ext-only-tests += tst-ext-concurrent-io.so
+ext-only-tests += tst-ext-rename-full.so
 
 specific-fs-tests := $($(fs_type)-only-tests)
 
@@ -177,6 +187,38 @@ tests := tst-iovcnt-guard.so tst-pthread.so misc-ramdisk.so tst-vblk.so tst-blk-
 	misc-ctxsw.so tst-read.so tst-symlink.so tst-openat.so \
 	tst-eventfd.so tst-remove.so misc-wake.so tst-epoll.so misc-lfring.so \
 	tst-sig-dfl-ignore.so \
+	tst-pgfork.so tst-fork-preempt.so \
+	tst-fork-cow-lost-write.so \
+	tst-fork-sharedptr-drift.so \
+	tst-fork-thread-unload.so \
+	tst-fork-pltgot.so \
+	tst-fork-symlookup.so \
+	tst-fork-vislookup.so \
+	libforksym.so \
+	tst-fork-child-mmap.so \
+	tst-fork-socket.so \
+	tst-fork-conn-socket.so \
+	tst-fork-overlap-sockets.so \
+	tst-fork-cow-leak.so \
+	tst-fork-shm-private.so \
+	tst-fork-ro-lifetime.so \
+	tst-cow-range-cover.so \
+	tst-fork-fdleak.so \
+	tst-fork-posix-shm.so \
+	tst-fork-shared-write.so \
+	tst-fork-shared-catalog.so \
+	tst-fork-serial.so \
+	tst-fork-sigchld-latch.so \
+	tst-fork-arena-freelist.so \
+	tst-fork-irq-cow.so \
+	tst-fork-shared-race.so \
+	tst-fork-timer-park-stress.so \
+	tst-fork-urandom.so \
+	tst-fork-concfork-objlist.so \
+	tst-fork-lock-noalloc.so \
+	tst-fork-itimer.so \
+	tst-reaper-unblocked.so \
+	tst-fork-wait-teardown.so \
 	misc-fsx.so tst-sleep.so tst-resolve.so tst-except.so \
 	misc-tcp-sendonly.so tst-tcp-nbwrite.so misc-tcp-hash-srv.so \
 	misc-loadbalance.so misc-scheduler.so tst-console.so tst-app.so \
@@ -204,7 +246,7 @@ tests := tst-iovcnt-guard.so tst-pthread.so misc-ramdisk.so tst-vblk.so tst-blk-
 	tst-pthread-setcancelstate.so tst-pin.so tst-run.so \
 	tst-pthread-affinity-inherit.so tst-sem-timed-wait.so \
 	tst-ttyname.so tst-pthread-barrier.so tst-feexcept.so tst-math.so \
-	tst-sigaltstack.so tst-fread.so tst-tcp-cork.so tst-tcp-v6.so \
+	tst-sigaltstack.so tst-fread.so tst-tcp-cork.so \
 	tst-calloc.so tst-crypt.so tst-non-fpic.so tst-small-malloc.so \
 	tst-getopt.so tst-getopt-pie.so tst-non-pie.so tst-semaphore.so \
 	tst-elf-init.so tst-realloc.so tst-setjmp.so \
@@ -215,7 +257,8 @@ tests := tst-iovcnt-guard.so tst-pthread.so misc-ramdisk.so tst-vblk.so tst-blk-
 	tst-fs-bench.so tst-pthread-create.so \
 	misc-futex-perf.so misc-syscall-perf.so tst-brk.so tst-reloc.so \
 	misc-vdso-perf.so tst-string-utils.so tst-elf-circular-reloc.so \
-	lib-circular-reloc1.so lib-circular-reloc2.so tst-rwlock.so
+	lib-circular-reloc1.so lib-circular-reloc2.so tst-rwlock.so \
+	tst-socket-timestamp.so tst-pktinfo.so
 #	tst-f128.so \
 
 # The OpenZFS-userspace-API tests only build/run under conf_zfs=openzfs (they
@@ -238,6 +281,8 @@ internal-api-tests := tst-app.so tst-async.so tst-dns-decname.so tst-bsd-evh.so 
 	tst-threadcomplete.so tst-tracepoint.so tst-unordered-ring-mpsc.so \
 	tst-vfs.so tst-wait-for.so tst-without-namespace.so
 internal-api-tests += tst-vfs-mount-pins.so
+internal-api-tests += tst-fork-lock-noalloc.so
+internal-api-tests += tst-reaper-unblocked.so
 
 ifeq ($(arch),x64)
 tests += tst-x64-unhandled-vector.so
@@ -257,6 +302,7 @@ tests += tst-ramfs-unlink-race.so
 tests += tst-rlimit.so
 tests += misc-nvme-sq-full.so
 tests += tst-rename-deadlock.so
+tests += tst-at-deadlock.so
 tests += tst-unlink-race.so
 tests += tst-close-range.so
 tests += tst-blk-all-devices.so
@@ -264,6 +310,7 @@ tests += tst-numa.so
 tests += tst-pthread-cleanup.so
 tests += tst-random-flush.so
 tests += tst-ramfs-rename.so
+tests += tst-rename-links.so
 tests += tst-dentry-rename-child.so
 tests += misc-tcp-syncache-flood.so
 tests += tst-umount-vget.so
@@ -272,6 +319,21 @@ tests += tst-locale-builtin.so
 tests += tst-locale-ctype.so
 tests += misc-ctype-dump.so
 tests += tst-mmap-cow.so
+tests += tst-locale-data.so
+tests += tst-locale-numeric.so
+tests += tst-locale-messages.so
+tests += misc-locale-dump.so
+tests += tst-locale-collate.so
+tests += tst-fork.so
+tests += tst-execve.so
+tests += payload-exit7.so
+tests += tst-fork-cow.so
+tests += tst-shmin.so
+tests += tst-fork-deep.so
+tests += tst-fork-file-mmap.so
+tests += tst-fork-cow-file-race.so
+tests += tst-fork-pagecache-ptes.so
+tests += tst-fork-arc-evict.so
 internal-api-tests += tst-random-flush.so
 tests += tst-umount-release.so
 internal-api-tests += tst-umount-release.so
@@ -280,6 +342,47 @@ $(out)/tests/tst-umount-release.o: COMMON += -DCONF_ZFS_OPENZFS
 endif
 tests += tst-blk-inflight.so
 internal-api-tests += tst-blk-inflight.so
+internal-api-tests += tst-fork-pagecache-ptes.so
+tests += tst-fork-pagecache-many.so
+internal-api-tests += tst-fork-pagecache-many.so
+tests += tst-fork-xcpu-free.so
+internal-api-tests += tst-fork-xcpu-free.so
+tests += tst-fork-msleep-wake.so
+tests += tst-fork-nvme-cid.so
+internal-api-tests += tst-fork-nvme-cid.so
+tests += tst-fork-large-alloc-frag.so
+internal-api-tests += tst-fork-large-alloc-frag.so
+tests += tst-fork-stack-frag.so
+internal-api-tests += tst-fork-stack-frag.so
+tests += tst-fork-kheap-headerless.so
+internal-api-tests += tst-fork-kheap-headerless.so
+tests += tst-fork-vma-split.so
+tests += tst-fork-cow-mt.so
+tests += tst-fork-hugepage-exit.so
+tests += tst-fork-pipe-blocks.so
+tests += tst-fork-window-tlb.so
+internal-api-tests += tst-fork-window-tlb.so
+tests += tst-fork-many-procs.so
+internal-api-tests += tst-fork-many-procs.so
+tests += tst-fork-arena-churn.so
+internal-api-tests += tst-fork-arena-churn.so
+tests += tst-fork-arena-big.so
+internal-api-tests += tst-fork-arena-big.so
+tests += tst-fork-arena-reuse.so
+internal-api-tests += tst-fork-arena-reuse.so
+tests += tst-fork-pthread-self.so
+tests += tst-fork-nested.so
+tests += tst-fork-shared-ro.so
+tests += tst-fork-stack-reshare.so
+tests += tst-fork-cow-count.so
+internal-api-tests += tst-fork-cow-count.so
+tests += tst-fork-signal-exit.so
+internal-api-tests += tst-fork-signal-exit.so
+tests += tst-fork-signal-interrupts.so
+tests += tst-fork-realloc-foreign.so
+internal-api-tests += tst-fork-realloc-foreign.so
+tests += tst-fork-dlopen.so
+internal-api-tests += tst-fork-dlopen.so
 
 # tst-pmu calls the kernel's x64 PMU readout, which only conf_pmu=1 builds.
 ifeq ($(arch),x64)
@@ -290,6 +393,52 @@ endif
 tests += tst-random-vfs.so
 internal-api-tests += tst-random-flush.so
 internal-api-tests += tst-random-vfs.so
+tests += tst-random-seed.so
+internal-api-tests += tst-random-seed.so
+tests += tst-iconv-gb18030.so tst-qsort.so
+
+# tst-qsort compiles musl's qsort.c in to test its internal helpers.
+$(out)/tests/tst-qsort.o: CFLAGS += -iquote $(src)/musl/src/internal \
+	-iquote $(src)/musl/arch/$(ARCH_STR) -Wno-dangling-pointer
+
+# Named locales (conf_locale=1, which reaches this Makefile via the
+# environment like conf_zfs): tst-locale-data checks either mode. With
+# conf_locale=1 the test locales are compiled with the build host's
+# localedef and go into the image under /usr/share/osv-locale-test (LOCPATH)
+# and, when the locale-data module is NOT in the image, /usr/lib/locale; the
+# build fails if they cannot be made (tst-locale-data would otherwise test
+# nothing). With conf_locale=0 no data is built.
+conf_locale ?= 0
+# conf_locale_data is set (14/full/none) only when the locale-data module is in
+# the image. Then that module owns /usr/lib/locale (the shipped data), so the
+# test harness does NOT also ship its own archive and da_DK there, and
+# tst-locale-data runs its shipped-data checks (OSV_LOCALE_SHIPPED).
+conf_locale_data ?=
+locale-shipped := $(if $(filter 14 full,$(conf_locale_data)),1,0)
+# -fno-builtin-to{upper,lower}: GCC otherwise folds comparisons of their
+# results with the C locale's range (tr_TR's toupper('i') is 'i').
+$(out)/tests/tst-locale-data.o: CXXFLAGS += -std=gnu++17 -DOSV_CONF_LOCALE=$(conf_locale) \
+	-DOSV_LOCALE_SHIPPED=$(locale-shipped) -fno-builtin-toupper -fno-builtin-tolower
+# tst-locale-builtin assumes the default directory holds no named locale; the
+# locale-data module ships the 14 there, so tell it (OSV_LOCALE_SHIPPED).
+$(out)/tests/tst-locale-builtin.o: CXXFLAGS += -std=gnu++17 -DOSV_LOCALE_SHIPPED=$(locale-shipped)
+$(out)/tests/tst-locale-numeric.o: CXXFLAGS += -std=gnu++17 -DOSV_CONF_LOCALE=$(conf_locale)
+# tst-locale-collate.inc is glibc's expected output (generated on Linux by
+# scripts/locale-oracle/collate/gen-collate-expected.c).
+$(out)/tests/tst-locale-collate.o: CXXFLAGS += -std=gnu++17 -I$(src)/tests -DOSV_CONF_LOCALE=$(conf_locale)
+$(out)/tests/tst-locale-messages.o: CXXFLAGS += -std=gnu++17 -DOSV_CONF_LOCALE=$(conf_locale)
+ifeq ($(conf_locale),1)
+# The test-data build runs ONLY at conf_locale=1 (localedef and msgfmt produce
+# the named-locale data, message catalogs and libc.mo the conf1 tests need).
+# make-test-locales.sh hard-fails if localedef/msgfmt are missing, so a conf1
+# image cannot ship without the data; conf0 never enters this block, so a
+# localedef failure cannot break the conf0 build (Stage 1a F2/F3).
+locale-test-data := $(out)/tests/locale-data
+locale-test-stamp := $(locale-test-data)/.stamp
+$(locale-test-stamp): $(src)/scripts/locale-oracle/make-test-locales.sh \
+		$(src)/scripts/locale-oracle/messages/mk-cats.sh
+	$(call quiet, sh $< $(locale-test-data) && touch $@, LOCALEDEF tests/locale-data)
+endif
 
 # Tests with special compilation parameters needed...
 $(out)/tests/tst-mmap.so: COMMON += -Wl,-z,now
@@ -429,7 +578,7 @@ common-boost-tests := tst-vfs.so tst-libc-locking.so misc-fs-stress.so \
 	tst-poll.so tst-bitset-iter.so tst-timer-set.so tst-clock.so \
 	tst-rcu-hashtable.so tst-unordered-ring-mpsc.so \
 	tst-seek.so tst-ctype.so tst-wctype.so tst-string.so tst-time.so tst-dax.so \
-	tst-net_if_test.so
+	tst-net_if_test.so tst-tcp-v6.so tst-tcp-v6-smoke.so tst-ipv6-internet.so tst-ifaddr-dump.so
 
 common-boost-tests += tst-rename-failure.so
 internal-api-tests += tst-rename-failure.so
@@ -460,6 +609,8 @@ solaris-tests := tst-solaris-taskq.so
 # The BSD sleep/wakeup port (bsd/porting/synch.cc) and the taskqueue on it.
 tests += tst-bsd-synch.so misc-bsd-taskq-bench.so
 internal-api-tests += tst-bsd-synch.so misc-bsd-taskq-bench.so
+tests += tst-fork-msleep-noalloc.so
+internal-api-tests += tst-fork-msleep-noalloc.so
 
 #FIXME: the misc-zfs-disk.c does not compile due to some header issues
 #zfs-tests := misc-zfs-disk.so misc-zfs-io.so misc-zfs-arc.so
@@ -502,9 +653,27 @@ build_all_tests: $(all_tests:%=$(out)/%)
 .PHONY: build_all_tests clean
 
 # Automatically generate usr.manifest which includes all tests.
-usr.manifest: build_all_tests $(lastword $(MAKEFILE_LIST)) usr.manifest.skel FORCE
+usr.manifest: build_all_tests $(lastword $(MAKEFILE_LIST)) usr.manifest.skel $(locale-test-stamp) FORCE
 	@echo "  generating modules/tests/usr.manifest"
 	@cat $@.skel > $@
+	@if [ -n "$(locale-test-stamp)" ]; then \
+		echo "/usr/share/osv-locale-test/dir/**: ./tests/locale-data/dir/**"; \
+		echo "/usr/share/osv-locale-test/fb/**: ./tests/locale-data/fb/**"; \
+		echo "/usr/share/osv-locale-test/localedef-version.txt: ./tests/locale-data/localedef-version.txt"; \
+		if [ "$(locale-shipped)" != 1 ]; then \
+			echo "/usr/lib/locale/locale-archive: ./tests/locale-data/arch/usr/lib/locale/locale-archive"; \
+			echo "/usr/lib/locale/da_DK.utf8/**: ./tests/locale-data/default/da_DK.utf8/**"; \
+		fi; \
+	fi >> $@
+	@if [ -d $(locale-test-data)/msg ]; then \
+		echo "/usr/share/osv-locale-test/msg/**: ./tests/locale-data/msg/**"; \
+	fi >> $@
+	@if [ -d $(locale-test-data)/libc-mo ]; then \
+		echo "/usr/share/locale/**: ./tests/locale-data/libc-mo/**"; \
+	fi >> $@
+	@if [ -f $(locale-test-data)/locale.alias ]; then \
+		echo "/usr/share/locale/locale.alias: ./tests/locale-data/locale.alias"; \
+	fi >> $@
 	@case "$(CROSS_PREFIX)" in \
 		"aarch64"*) ./add_aarch64_boost_libraries.sh $(OSV_BASE) >> $@ ;; \
 		*) LD_LIBRARY_PATH=$(boost-lib-dir) ldd $(addprefix $(out)/tests/,$(boost-tests)) $(addprefix $(out)/tests/,$(boost-program-options-tests)) | grep $(manifest-lib-pattern) | sed 's/ *[^ ] *\(.*\) => \(.*\) .*/\/usr\/lib\/\1: \2/' | sort | uniq >> $@ ;; \
