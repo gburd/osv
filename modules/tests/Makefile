@@ -327,11 +327,11 @@ ifeq ($(conf_fs_9p_tcp),1)
 tests += tst-9p-fs.so
 internal-api-tests += tst-9p-fs.so
 endif
+internal-api-tests += tst-fork-lock-noalloc.so
+internal-api-tests += tst-reaper-unblocked.so
 tests += tst-namespace-reuse.so
 tests += lib-namespace-reuse.so
 internal-api-tests += tst-namespace-reuse.so
-internal-api-tests += tst-fork-lock-noalloc.so
-internal-api-tests += tst-reaper-unblocked.so
 
 ifeq ($(arch),x64)
 tests += tst-x64-unhandled-vector.so
@@ -503,6 +503,7 @@ $(locale-test-stamp): $(src)/scripts/locale-oracle/make-test-locales.sh \
 		$(src)/scripts/locale-oracle/messages/mk-cats.sh
 	$(call quiet, sh $< $(locale-test-data) && touch $@, LOCALEDEF tests/locale-data)
 endif
+tests += tst-elf-reuse-address.so libelf_big_bss.so
 
 # Tests with special compilation parameters needed...
 $(out)/tests/tst-mmap.so: COMMON += -Wl,-z,now
