@@ -198,7 +198,7 @@ ifneq ($(MAKECMDGOALS),menuconfig)
 # Include the kernel configuration file if present, otherwise generate a default one
 ifeq (,$(wildcard $(out)/gen/config/kernel_conf.mk))
     $(info Generating default kernel configuration file)
-    $(shell make -f conf/Makefile -j1 config 1>/dev/null)
+    $(shell make -f conf/Makefile -j1 config conf_fork=$(conf_fork) 1>/dev/null)
 endif
 include $(out)/gen/config/kernel_conf.mk
 endif
@@ -370,6 +370,9 @@ else
 endif
 
 ifeq ($(arch),x64)
+INCLUDES += -isystem external/$(arch)/acpica/source/include
+endif
+ifeq ($(arch)-$(conf_drivers_acpi),aarch64-1)
 INCLUDES += -isystem external/$(arch)/acpica/source/include
 endif
 
@@ -629,8 +632,40 @@ include $(libfdt_base)/Makefile.libfdt
 libfdt-source := $(patsubst %.c, $(libfdt_base)/%.c, $(LIBFDT_SRCS))
 libfdt = $(patsubst %.c, %.o, $(libfdt-source))
 
-$(out)/preboot.elf: arch/$(arch)/preboot.ld $(out)/arch/$(arch)/preboot.o
-	$(call quiet, $(LD) -o $@ -T $^, LD $@)
+# ACPICA, for the PCI host bridge description (_CRS, _PRT) that UEFI firmware
+# leaves in the DSDT.  The x86 copy is too old to know aarch64 is a 64-bit
+# target, so aarch64 carries a current ACPICA of its own.
+ifeq ($(conf_drivers_acpi),1)
+ifeq (,$(wildcard external/$(arch)/acpica/source))
+    $(error Missing external/$(arch)/acpica/ directory. Please run "git submodule update --init external/$(arch)/acpica")
+endif
+acpi-defines = -DACPI_USE_LOCAL_CACHE
+# Not built: the AML debugger, the disassembler and the resource dumper
+# (used only by the debugger), which current ACPICA no longer compiles out
+# with #ifdef; and utprint.c/utclib.c, ACPICA's own printf and C library for
+# hosts without one, which would clash with libc.
+acpi-source := $(shell find external/$(arch)/acpica/source/components -type f -name '*.c' \
+	-not -path '*/debugger/*' -not -path '*/disassembler/*' -not -name rsdump.c \
+	-not -name utprint.c -not -name utclib.c)
+acpi = $(patsubst %.c, %.o, $(acpi-source))
+$(acpi:%=$(out)/%): CFLAGS += -fno-strict-aliasing -Wno-stringop-truncation
+endif
+
+# The UEFI stub (arch/aarch64/efi-stub.c): freestanding and position
+# independent with no dynamic relocations, since the PE header declares none.
+# -fno-jump-tables keeps switch statements from needing address tables.
+efi-stub-flags = -ffreestanding -fno-stack-protector -fno-builtin -fpie \
+	-fno-asynchronous-unwind-tables -fno-unwind-tables -fno-jump-tables \
+	-fno-common -Os -Wall -Wextra -Werror -mgeneral-regs-only
+
+$(out)/arch/$(arch)/efi-stub.o: arch/$(arch)/efi-stub.c
+	$(makedir)
+	$(call quiet, $(CC) $(efi-stub-flags) -c -o $@ $<, CC arch/$(arch)/efi-stub.c)
+
+$(out)/preboot.elf: arch/$(arch)/preboot.ld $(out)/arch/$(arch)/preboot.o \
+		$(out)/arch/$(arch)/efi-stub.o
+	$(call quiet, $(LD) -o $@ -T $(filter %.ld, $^) $(filter %.o, $^), LD $@)
+	$(call very-quiet, CROSS_PREFIX=$(CROSS_PREFIX) scripts/check-efi-stub.sh $@ $(out)/arch/$(arch)/efi-stub.o)
 
 $(out)/preboot.bin: $(out)/preboot.elf
 	$(call quiet, $(OBJCOPY) -O binary $^ $@, OBJCOPY $@)
@@ -777,6 +812,41 @@ bsd += bsd/sys/netinet/cc/cc_cubic.o
 bsd += bsd/sys/netinet/cc/cc_htcp.o
 bsd += bsd/sys/netinet/cc/cc_newreno.o
 bsd += bsd/sys/netinet/arpcache.o
+ifeq ($(conf_networking_ipv6),1)
+ifeq ($(conf_networking_dhcp6),1)
+bsd += bsd/porting/dhcp6.o
+endif
+bsd += bsd/sys/netinet6/dest6.o
+bsd += bsd/sys/netinet6/frag6.o
+bsd += bsd/sys/netinet6/icmp6.o
+$(out)/bsd/sys/netinet6/icmp6.o: COMMON+=-Wno-address-of-packed-member
+bsd += bsd/sys/netinet6/in6.o
+$(out)/bsd/sys/netinet6/in6.o: COMMON+=-fno-strict-aliasing
+bsd += bsd/sys/netinet6/in6_cksum.o
+bsd += bsd/sys/netinet6/in6_ifattach.o
+bsd += bsd/sys/netinet6/in6_mcast.o
+bsd += bsd/sys/netinet6/in6_pcb.o
+bsd += bsd/sys/netinet6/in6_proto.o
+bsd += bsd/sys/netinet6/in6_rmx.o
+$(out)/bsd/sys/netinet6/in6_rmx.o: COMMON+=-fno-strict-aliasing
+bsd += bsd/sys/netinet6/in6_src.o
+bsd += bsd/sys/netinet6/ip6_forward.o
+bsd += bsd/sys/netinet6/ip6_id.o
+bsd += bsd/sys/netinet6/ip6_input.o
+bsd += bsd/sys/netinet6/ip6_output.o
+bsd += bsd/sys/netinet6/mld6.o
+$(out)/bsd/sys/netinet6/mld6.o: COMMON+=-Wno-address-of-packed-member
+bsd += bsd/sys/netinet6/nd6.o
+$(out)/bsd/sys/netinet6/nd6.o: COMMON+=-fno-strict-aliasing
+bsd += bsd/sys/netinet6/nd6_nbr.o
+bsd += bsd/sys/netinet6/nd6_rtr.o
+$(out)/bsd/sys/netinet6/nd6_rtr.o: COMMON+=-fno-strict-aliasing
+bsd += bsd/sys/netinet6/raw_ip6.o
+$(out)/bsd/sys/netinet6/raw_ip6.o: COMMON+=-Wno-address-of-packed-member
+bsd += bsd/sys/netinet6/route6.o
+bsd += bsd/sys/netinet6/scope6.o
+bsd += bsd/sys/netinet6/udp6_usrreq.o
+endif
 endif
 ifeq ($(conf_drivers_xen),1)
 bsd += bsd/sys/xen/evtchn.o
@@ -947,6 +1017,9 @@ endif
 endif # x64
 
 ifeq ($(arch),aarch64)
+ifeq ($(conf_drivers_acpi),1)
+drivers += drivers/acpi.o
+endif
 drivers += drivers/mmio-isa-serial.o
 drivers += drivers/pl011.o
 drivers += drivers/pl031.o
@@ -1010,6 +1083,12 @@ objects += arch/$(arch)/firmware.o
 objects += arch/$(arch)/hypervisor.o
 objects += arch/$(arch)/interrupt.o
 objects += arch/$(arch)/clone.o
+# core/fork_arena.o is linked in every build: with conf_fork=0 it only
+# provides the no-op fork_kernel_heap_push/pop that libc and BSD code call.
+objects += core/fork_arena.o
+ifeq ($(conf_fork),1)
+objects += arch/$(arch)/fork.o
+endif
 ifeq ($(conf_drivers_pci),1)
 objects += arch/$(arch)/pci.o
 objects += arch/$(arch)/msi.o
@@ -1039,6 +1118,9 @@ objects += arch/$(arch)/memmove.o
 endif
 objects += arch/$(arch)/sched.o
 objects += $(libfdt)
+ifeq ($(conf_drivers_acpi),1)
+objects += $(acpi)
+endif
 endif
 
 ifeq ($(arch),x64)
@@ -1175,8 +1257,10 @@ musl += ctype/isspace.o
 musl += ctype/isupper.o
 musl += ctype/isxdigit.o
 musl += ctype/toascii.o
+ifneq ($(conf_locale),1)
 musl += ctype/tolower.o
 musl += ctype/toupper.o
+endif
 
 musl += dirent/alphasort.o
 musl += dirent/scandir.o
@@ -1200,28 +1284,67 @@ environ_musl += string/strchrnul.c
 
 musl += ctype/__ctype_b_loc.o
 
-musl += errno/strerror.o
+# strerror, strerror_l, strsignal, gai_strerror, regerror: glibc's English
+# text, translated through the "libc" message domain with conf_locale=1
+# (libc/locale/messages.cc); sys_errlist holds the same text.
 libc += errno/strerror.o
+libc += locale/messages.o
 
 musl += locale/catclose.o
-musl += locale/__mo_lookup.o
-$(out)/musl/src/locale/__mo_lookup.o: CFLAGS += $(cc-hide-flags-$(conf_hide_symbols))
-musl += locale/pleval.o
+# __mo_lookup.o and pleval.o (musl's gettext internals) are dead since
+# Stage 1d: gettext.cc owns .mo lookup and plural evaluation in both configs
+# (conf0's intl.c stub is a msgid passthrough). Dropped. catopen/catgets/
+# catclose stay: they are the POSIX catgets API, unrelated to gettext.
 musl += locale/catgets.o
 libc += locale/catopen.o
-libc += locale/intl.o
 libc += locale/locale.o
+ifeq ($(conf_locale),1)
+# gettext (gettext.cc, .mo catalogs and plural expressions in mo.cc); with
+# conf_locale=0 the intl.c stub returns the msgid.
+libc += locale/gettext.o
+libc += locale/mo.o
+$(out)/libc/locale/messages.o: CXXFLAGS += -DOSV_CONF_LOCALE=1
+libc += locale/locale-data.o
+# LC_NUMERIC in printf, scanf and strtod: every file that includes
+# libc/internal/osv-numeric.h (without the flag it is C's stub)
+libc += locale/numeric.o
+osv-numeric-users := locale/numeric.o stdio/vfprintf.o stdio/vfwprintf.o stdio/vfscanf.o \
+	stdio/vfwscanf.o internal/floatscan.o internal/intscan.o stdlib/strtod.o \
+	locale/strtod_l.o locale/strtof_l.o locale/strtold_l.o
+$(addprefix $(out)/libc/, $(osv-numeric-users)): CFLAGS += -DOSV_CONF_LOCALE=1
+$(out)/libc/locale/locale.o: CXXFLAGS += -DOSV_CONF_LOCALE=1
+$(out)/libc/locale/locale-data.o: CXXFLAGS += -std=gnu++17
+# A loaded locale's LC_CTYPE tables (wide classes, maps, widths; byte tables
+# in ctype-byte.cc, which serves C and C.UTF-8 from musl's renamed objects).
+$(out)/libc/locale/wctype.o: CXXFLAGS += -DOSV_CONF_LOCALE=1
+libc += locale/ctype-byte.o
+# (hidden: they are not part of OSv's ABI; ctype-byte.cc exports the real names)
+$(out)/musl/src/ctype/__ctype_b_loc.o: CFLAGS += -D__ctype_b_loc=__osv_musl_ctype_b_loc -fvisibility=hidden
+$(out)/musl/src/ctype/__ctype_toupper_loc.o: CFLAGS += -D__ctype_toupper_loc=__osv_musl_ctype_toupper_loc -fvisibility=hidden
+$(out)/musl/src/ctype/__ctype_tolower_loc.o: CFLAGS += -D__ctype_tolower_loc=__osv_musl_ctype_tolower_loc -fvisibility=hidden
+endif
 libc += locale/ctype-utf8.o
 libc += locale/wctype.o
+ifneq ($(conf_locale),1)
 musl += locale/localeconv.o
+libc += locale/intl.o
+endif
+ifneq ($(conf_locale),1)
 musl += locale/strcoll.o
-musl += locale/strfmon.o
-libc += locale/strtod_l.o
-libc += locale/strtof_l.o
-libc += locale/strtold_l.o
 musl += locale/strxfrm.o
 musl += locale/wcscoll.o
 musl += locale/wcsxfrm.o
+else
+# A loaded locale's LC_COLLATE (strcoll, strxfrm, wcscoll, wcsxfrm and _l).
+libc += locale/collate.o
+$(out)/libc/locale/collate.o: CXXFLAGS += -std=gnu++17
+endif
+libc += locale/strfmon.o
+$(out)/libc/locale/strfmon.o: pre-include-api = -isystem include/api/internal_musl_headers -isystem musl/src/include
+libc += locale/rpmatch.o
+libc += locale/strtod_l.o
+libc += locale/strtof_l.o
+libc += locale/strtold_l.o
 
 musl += math/__cos.o
 musl += math/__cosdf.o
@@ -1256,6 +1379,8 @@ musl += math/__math_uflowf.o
 musl += math/__math_divzero.o
 musl += math/__math_divzerof.o
 musl += math/__math_invalid.o
+# musl 1.2.x added a long-double variant, referenced by sqrtl().
+musl += math/__math_invalidl.o
 musl += math/__math_invalidf.o
 musl += math/acos.o
 musl += math/acosf.o
@@ -1451,6 +1576,10 @@ musl += math/sinhf.o
 musl += math/sinhl.o
 musl += math/sinl.o
 musl += math/sqrt.o
+# musl 1.2.2 rewrote the software sqrt to use a lookup table
+# (__rsqrt_tab), which lives in this new file.  sqrt/sqrtf/sqrtl all
+# reference it.
+musl += math/sqrt_data.o
 musl += math/sqrtf.o
 musl += math/sqrtl.o
 musl += math/tan.o
@@ -1548,6 +1677,10 @@ musl += network/dns_parse.o
 musl += network/in6addr_any.o
 musl += network/in6addr_loopback.o
 musl += network/lookup_name.o
+# dns_parse_callback()'s `family` is set on every path that reaches its
+# use (the rr != ctx->rrtype check leaves only RR_A and RR_AAAA), but gcc
+# cannot see it through the switch.  Same treatment as res_msend.o above.
+$(out)/musl/src/network/lookup_name.o: CFLAGS += -Wno-maybe-uninitialized $(cc-hide-flags-$(conf_hide_symbols))
 musl += network/lookup_serv.o
 libc += network/getnameinfo.o
 libc += network/__dns.o
@@ -1563,8 +1696,10 @@ musl += network/if_indextoname.o
 $(out)/musl/src/network/if_indextoname.o: CFLAGS += --include libc/syscall_to_function.h --include libc/network/__socket.h -Wno-stringop-truncation
 musl += network/if_nametoindex.o
 $(out)/musl/src/network/if_nametoindex.o: CFLAGS += --include libc/syscall_to_function.h --include libc/network/__socket.h -Wno-stringop-truncation
-musl += network/gai_strerror.o
-musl += network/h_errno.o
+# musl 1.2.x's h_errno.c reaches into musl's struct pthread via
+# pthread_impl.h, which OSv does not use.  Ours is thread-local via
+# __thread instead; see libc/network/h_errno.c.
+libc += network/h_errno.o
 musl += network/getservbyname_r.o
 musl += network/getservbyname.o
 musl += network/getservbyport_r.o
@@ -1593,11 +1728,20 @@ musl += prng/srand48.o
 libc += random.o
 
 libc += process/execve.o
+ifeq ($(conf_fork),1)
+libc += process/fork.o
+endif
 musl += process/execle.o
 musl += process/execv.o
 musl += process/execl.o
 libc += process/waitpid.o
+# When fork() is enabled, our waitpid.cc provides wait()/waitpid()/wait4()
+# backed by the fork() child registry, superseding musl's process/wait.o.
+# When fork() is disabled, waitpid.cc provides only the ECHILD waitpid() stub,
+# so keep musl's wait.o for wait()/wait4().
+ifneq ($(conf_fork),1)
 musl += process/wait.o
+endif
 
 musl += setjmp/$(musl_arch)/setjmp.o
 musl += setjmp/$(musl_arch)/longjmp.o
@@ -1640,6 +1784,10 @@ musl += stdio/__towrite.o
 musl += stdio/__uflow.o
 libc += stdio/__vfprintf_chk.o
 libc += stdio/ofl.o
+# musl 1.2.4 dropped the LFS64 symbol aliases, keeping only macros.  The
+# host libstdc++.a still references fseeko64/ftello64 as symbols.
+libc += stdio/lfs64_aliases.o
+libc += fstat_musl.o
 musl += stdio/ofl_add.o
 musl += stdio/asprintf.o
 musl += stdio/clearerr.o
@@ -1729,11 +1877,11 @@ musl += stdio/vasprintf.o
 libc += stdio/vdprintf.o
 libc += stdio/vfprintf.o
 $(out)/libc/stdio/vfprintf.o: COMMON += -Wno-maybe-uninitialized
-musl += stdio/vfscanf.o
-$(out)/musl/src/stdio/vfscanf.o: COMMON += -Wno-maybe-uninitialized
-musl += stdio/vfwprintf.o
-musl += stdio/vfwscanf.o
-$(out)/musl/src/stdio/vfwscanf.o: COMMON += -Wno-maybe-uninitialized
+libc += stdio/vfscanf.o
+$(out)/libc/stdio/vfscanf.o: COMMON += -Wno-maybe-uninitialized
+libc += stdio/vfwprintf.o
+libc += stdio/vfwscanf.o
+$(out)/libc/stdio/vfwscanf.o: COMMON += -Wno-maybe-uninitialized
 musl += stdio/vprintf.o
 musl += stdio/vscanf.o
 libc += stdio/vsnprintf.o
@@ -1765,9 +1913,11 @@ musl += stdlib/ldiv.o
 musl += stdlib/llabs.o
 musl += stdlib/lldiv.o
 musl += stdlib/qsort.o
+# musl 1.2.3 split qsort() out of qsort.c, which now defines only __qsort_r().
+# Without qsort_nr.o the kernel links with no qsort symbol at all, and nothing
+# in the build says so.
+musl += stdlib/qsort_nr.o
 $(out)/musl/src/stdlib/qsort.o: COMMON += -Wno-dangling-pointer
-libc += stdlib/qsort_r.o
-$(out)/libc/stdlib/qsort_r.o: COMMON += -Wno-dangling-pointer
 libc += stdlib/strtol.o
 libc += stdlib/strtod.o
 libc += stdlib/wcstol.o
@@ -1833,7 +1983,6 @@ musl += string/strrchr.o
 musl += string/strsep.o
 libc += string/stresep.o
 libc_to_hide += string/stresep.o
-musl += string/strsignal.o
 musl += string/strspn.o
 musl += string/strstr.o
 musl += string/strtok.o
@@ -1874,7 +2023,10 @@ libc += string/__wmemmove_chk.o
 musl += string/wmemset.o
 libc += string/__wmemset_chk.o
 
-musl += temp/__randname.o
+# musl 1.2.x's __randname.c seeds from musl's struct pthread via
+# pthread_impl.h, which OSv does not use.  Ours uses gettid();
+# see libc/temp/__randname.c.
+libc += temp/__randname.o
 musl += temp/mkdtemp.o
 musl += temp/mkstemp.o
 musl += temp/mktemp.o
@@ -1882,6 +2034,22 @@ musl += temp/mkostemp.o
 musl += temp/mkostemps.o
 
 musl += time/__map_file.o
+# musl 1.2.x's __map_file.c switched from syscall(SYS_fstat, ...) on a
+# struct kstat to the hidden __fstat() on a struct stat.
+#
+# *** DO NOT REINSTATE -D__fstat=fstat HERE. ***  musl declares
+#     hidden int __fstat(int, struct stat *);
+# in src/include/sys/stat.h, so that -D rewrote the DECLARATION as well as
+# the call, making this TU declare OSv's own fstat as HIDDEN.  A hidden
+# declaration in any translation unit wins at link time, so fstat was
+# demoted from GLOBAL to STB_LOCAL in loader.elf.  OSv's runtime resolver
+# only matches GLOBAL/WEAK, so every glibc-linked shared object importing
+# fstat (all the OpenZFS userspace libraries carry U fstat@GLIBC_2.33, since
+# glibc 2.33 made fstat a real symbol rather than an inline over __fxstat)
+# failed to load:  /libzutil.so: failed looking up symbol fstat
+# i.e. conf_zfs=openzfs compiled but could not boot.  stat/lstat/fstatat were
+# unaffected only because nothing rewrote their names.
+# libc/fstat_musl.c now provides a REAL non-hidden __fstat instead.
 $(out)/musl/src/time/__map_file.o: CFLAGS += --include libc/syscall_to_function.h -Wno-incompatible-pointer-types
 musl += time/__month_to_secs.o
 musl += time/__secs_to_tm.o
@@ -1900,11 +2068,12 @@ musl += time/gmtime_r.o
 musl += time/localtime.o
 musl += time/localtime_r.o
 musl += time/mktime.o
-musl += time/strftime.o
-musl += time/strptime.o
+libc += time/strftime.o
+$(out)/libc/time/strftime.o: pre-include-api = -isystem include/api/internal_musl_headers -isystem musl/src/include
+libc += time/strptime.o
+$(out)/libc/time/strptime.o: pre-include-api = -isystem include/api/internal_musl_headers -isystem musl/src/include
 musl += time/time.o
 musl += time/timegm.o
-musl += time/wcsftime.o
 musl += time/ftime.o
 $(out)/libc/time/ftime.o: CFLAGS += -Ilibc/include
 
@@ -1934,7 +2103,6 @@ $(out)/musl/src/regex/regexec.o: CFLAGS += -UNDEBUG
 # In the C locale glibc's regex and fnmatch take each high byte as one character.
 $(out)/musl/src/regex/fnmatch.o $(out)/musl/src/regex/regcomp.o \
 $(out)/musl/src/regex/regexec.o: CFLAGS += -Dmbtowc=__osv_mbtowc_cu
-musl += regex/regerror.o
 musl += regex/tre-mem.o
 $(out)/musl/src/regex/tre-mem.o: CFLAGS += -UNDEBUG
 
@@ -2457,11 +2625,21 @@ OPENSSL_INCLUDE := $(shell ls -d /nix/store/mvl4lw9v8p9f6hlw258j2slrhy7gjggl-ope
 ZLIB_INCLUDE := $(shell ls -d /nix/store/pcs65d7kzpd5dq3wm1nx99i3ax8y1dw6-zlib-1.3-dev/include 2>/dev/null || \
 	ls -d /nix/store/*-zlib-*-dev/include 2>/dev/null | head -1)
 
+# musl 1.2.6 (taken by #1517) narrowed the LFS64 alias gating: 1.2.1's
+# include/dirent.h exposed readdir64/dirent64 under
+# "#if defined(_LARGEFILE64_SOURCE) || defined(_GNU_SOURCE)", while 1.2.6's
+# include/dirent.h:71 gates them on _LARGEFILE64_SOURCE ALONE.  These
+# illumos-derived sources use the 64-suffixed spellings (stat64, fstat64,
+# statfs64, pread64, pwrite64, open64, readdir64, lstat64, dirent64), so the
+# name must be requested explicitly.  On a 64-bit target the aliases are plain
+# #defines to the unsuffixed forms, so this changes no code, only which names
+# are visible -- the same argument as the $(libzfs-objects) treatment below.
 ozfs-cflags-common = \
 	$(foreach p, $(strip $(ozfs-userspace-includes)), -isystem $(p)) \
 	$(if $(OPENSSL_INCLUDE), -isystem $(OPENSSL_INCLUDE)) \
 	$(if $(ZLIB_INCLUDE), -isystem $(ZLIB_INCLUDE)) \
 	-D_GNU_SOURCE \
+	-D_LARGEFILE64_SOURCE \
 	-D__OSV__ \
 	-DHAVE_ATTRIBUTE_VISIBILITY_DEFAULT \
 	'-DTEXT_DOMAIN=""' \
@@ -2895,7 +3073,12 @@ $(libzfs-objects): post-includes-bsd =
 
 $(libzfs-objects): kernel-defines =
 
-$(libzfs-objects): CFLAGS += -D_GNU_SOURCE
+# musl 1.2.4 stopped exposing the LFS64 aliases (readdir64, dirent64,
+# off64_t, ...) under _GNU_SOURCE; they now need _LARGEFILE64_SOURCE
+# named explicitly.  These illumos-derived sources use those spellings.
+# On a 64-bit target the aliases are plain #defines to the unsuffixed
+# forms, so this changes no code, only which names are visible.
+$(libzfs-objects): CFLAGS += -D_GNU_SOURCE -D_LARGEFILE64_SOURCE
 
 $(libzfs-objects): CFLAGS += -Wno-switch -D__va_list=__builtin_va_list '-DTEXT_DOMAIN=""' \
 			-Wno-maybe-uninitialized -Wno-unused-variable -Wno-unknown-pragmas -Wno-unused-function \
