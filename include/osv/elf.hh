@@ -722,7 +722,9 @@ private:
     void initialize_libvdso();
 private:
     mutex _mutex;
-    void* _next_alloc;
+    // Where this program's objects are placed: each gets the first free
+    // range of addresses at or above it.
+    void* _load_hint;
     std::shared_ptr<object> _core;
     std::shared_ptr<object> _libvdso;
     std::map<std::string, std::weak_ptr<object>> _files;

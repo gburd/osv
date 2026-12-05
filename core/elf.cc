@@ -1621,7 +1621,7 @@ void create_main_program()
 }
 
 program::program(void* addr)
-    : _next_alloc(addr)
+    : _load_hint(addr)
 {
 #ifdef __x86_64__
     void *program_base = (void*)(ELF_IMAGE_START + OSV_KERNEL_VM_SHIFT);
@@ -1844,9 +1844,9 @@ program::load_object(std::string name, std::vector<std::string> extra_path,
             // copies the hold too (inherit_as_objects runs after the clone).
             hold_in_as(as, ef);
         }
-        claim_range(ef.get(), _next_alloc);
+        claim_range(ef.get(), _load_hint);
 #else
-        ef->set_base(_next_alloc);
+        ef->reserve_address_range(_load_hint);
 #endif
         ef->set_visibility(ThreadOnly);
         ef->set_dlopen_ed(dlopen);
@@ -1877,8 +1877,6 @@ program::load_object(std::string name, std::vector<std::string> extra_path,
         if (!ef->owner_as())
             add_debugger_obj(ef.get());   // gdb reads AS0
 #else
-        if (ef->is_pic())
-            _next_alloc = ef->end();
         add_debugger_obj(ef.get());
 #endif
         loaded_objects.push_back(ef);
