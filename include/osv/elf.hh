@@ -615,6 +615,13 @@ public:
     static const ulong core_module_index;
 
     explicit program(void* base = reinterpret_cast<void*>(program_base));
+    ~program();
+    /**
+     * True when no object loaded in this program is still alive and no
+     * other thread is loading or unloading one, so the program can be
+     * destroyed and its namespace reused.
+     */
+    bool idle();
     /**
      * Load a shared library, and return an interface to it.
      *
@@ -659,6 +666,13 @@ public:
      * method which also passes any argv passed to the application.
      */
     void init_library(int argc = 0, char **argv = nullptr);
+
+    /**
+     * Forget the objects that get_library() loaded with delay_init and that
+     * init_library() has not initialized yet, for example because the
+     * application that loaded them is destroyed before it runs.
+     */
+    void discard_delayed_init();
 
     /**
      * Set the default search path for get_library().
@@ -708,7 +722,9 @@ private:
     void initialize_libvdso();
 private:
     mutex _mutex;
-    void* _next_alloc;
+    // Where this program's objects are placed: each gets the first free
+    // range of addresses at or above it.
+    void* _load_hint;
     std::shared_ptr<object> _core;
     std::shared_ptr<object> _libvdso;
     std::map<std::string, std::weak_ptr<object>> _files;

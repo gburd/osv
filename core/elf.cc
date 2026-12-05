@@ -1621,7 +1621,7 @@ void create_main_program()
 }
 
 program::program(void* addr)
-    : _next_alloc(addr)
+    : _load_hint(addr)
 {
 #ifdef __x86_64__
     void *program_base = (void*)(ELF_IMAGE_START + OSV_KERNEL_VM_SHIFT);
@@ -1693,6 +1693,48 @@ program::program(void* addr)
     _modules_rcu.assign(ml);
 
     initialize_libvdso();
+}
+
+program::~program()
+{
+    // The core object first: its destructor takes its entry out of the dtv
+    // list, which must still exist.  (A namespace's vdso object is the base
+    // program's.)  Then the lists, which the rcu_ptr members do not free.
+    _core.reset();
+    _libvdso.reset();
+    osv::rcu_dispose(_modules_rcu.read_by_owner());
+    osv::rcu_dispose(_module_index_list_rcu.read_by_owner());
+}
+
+bool program::idle()
+{
+    // remove_object() and get_library() run under _mutex.  A program whose
+    // _mutex another thread holds is busy, not idle, and the caller tries
+    // again later.  Waiting for it instead could deadlock: remove_object()
+    // runs fini functions under _mutex, and they may start or destroy an
+    // application in a new namespace, which waits for our caller's lock.
+    // (The thread that holds _mutex gets it here too, but then the object
+    // it is unloading is still in the list checked below.)
+    if (!_mutex.try_lock()) {
+        return false;
+    }
+    SCOPE_ADOPT_LOCK(_mutex);
+    // dlopen() of a library the kernel supplies (libc.so.6, for one) returns
+    // the core object itself, so a handle can hold it after every loaded
+    // object is gone.
+    if (_core.use_count() > 1) {
+        return false;
+    }
+    // An object waiting in _modules_to_delete still has its entry in this
+    // list, until its destructor's free_dtv().
+    SCOPE_LOCK(_module_index_list_mutex);
+    auto list = _module_index_list_rcu.read_by_owner();
+    for (auto obj : *list) {
+        if (obj && obj != _core.get()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void program::initialize_libvdso()
@@ -1802,9 +1844,9 @@ program::load_object(std::string name, std::vector<std::string> extra_path,
             // copies the hold too (inherit_as_objects runs after the clone).
             hold_in_as(as, ef);
         }
-        claim_range(ef.get(), _next_alloc);
+        claim_range(ef.get(), _load_hint);
 #else
-        ef->set_base(_next_alloc);
+        ef->reserve_address_range(_load_hint);
 #endif
         ef->set_visibility(ThreadOnly);
         ef->set_dlopen_ed(dlopen);
@@ -1835,8 +1877,6 @@ program::load_object(std::string name, std::vector<std::string> extra_path,
         if (!ef->owner_as())
             add_debugger_obj(ef.get());   // gdb reads AS0
 #else
-        if (ef->is_pic())
-            _next_alloc = ef->end();
         add_debugger_obj(ef.get());
 #endif
         loaded_objects.push_back(ef);
@@ -1938,6 +1978,14 @@ void program::init_library(int argc, char** argv)
         for (unsigned i = 0; i < size; i++) {
             loaded_objects[i]->set_visibility(Public);
         }
+        _loaded_objects_stack.pop();
+    }
+}
+
+void program::discard_delayed_init()
+{
+    SCOPE_LOCK(_mutex);
+    while (!_loaded_objects_stack.empty()) {
         _loaded_objects_stack.pop();
     }
 }
