@@ -246,6 +246,7 @@ tests += tst-vfs-remote.so
 internal-api-tests += tst-vfs-remote.so
 tests += tst-tlb-flush-kernel-thread.so
 internal-api-tests += tst-tlb-flush-kernel-thread.so
+tests += tst-uid.so
 
 ifeq ($(arch),x64)
 tests += tst-x64-unhandled-vector.so
