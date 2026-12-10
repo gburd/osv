@@ -177,10 +177,80 @@ static void test_too_many_iovecs()
     close(u);
 }
 
+// Send @len bytes of @buf over @sock, split across two iovecs.
+static ssize_t send2(int sock, const char* buf, size_t len, int flags)
+{
+    struct iovec iov[2] = {
+        { (void*)buf, len / 2 },
+        { (void*)(buf + len / 2), len - len / 2 },
+    };
+    struct msghdr m;
+    memset(&m, 0, sizeof(m));
+    m.msg_iov = iov;
+    m.msg_iovlen = 2;
+    return sendmsg(sock, &m, flags);
+}
+
+// Receive into @buf, split across two iovecs, offering a control buffer.
+static ssize_t recv2(int sock, char* buf, size_t len, int flags, struct msghdr* m,
+                     cmsg_buf* c)
+{
+    static struct iovec iov[2];
+    iov[0] = { buf, len / 2 };
+    iov[1] = { buf + len / 2, len - len / 2 };
+    memset(m, 0, sizeof(*m));
+    m->msg_iov = iov;
+    m->msg_iovlen = 2;
+    m->msg_control = c->buf;
+    m->msg_controllen = sizeof(c->buf);
+    return recvmsg(sock, m, flags);
+}
+
+// sendmsg() and recvmsg() on a socketpair, with no ancillary data.
+static void test_socketpair()
+{
+    int sv[2];
+    report(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair(AF_UNIX, SOCK_STREAM)");
+
+    char in[8] = {};
+    struct msghdr m;
+    cmsg_buf c;
+    report(send2(sv[0], "abcdef", 6, 0) == 6, "socketpair: sendmsg() of 6 bytes in 2 iovecs");
+    ssize_t r = recv2(sv[1], in, 6, 0, &m, &c);
+    report(r == 6 && !memcmp(in, "abcdef", 6), "socketpair: recvmsg() into 2 iovecs");
+    report(m.msg_controllen == 0, "socketpair: no ancillary data, msg_controllen 0");
+
+    // A recvmsg() of what write() sent, and the other direction.
+    report(write(sv[1], "xyz", 3) == 3, "socketpair: write() the other way");
+    r = recv2(sv[0], in, 8, 0, &m, &c);
+    report(r == 3 && !memcmp(in, "xyz", 3), "socketpair: recvmsg() returns what is there");
+
+    r = recv2(sv[1], in, 8, MSG_DONTWAIT, &m, &c);
+    report(r == -1 && errno == EAGAIN, "socketpair: recvmsg(MSG_DONTWAIT) with nothing queued: EAGAIN");
+    // MSG_PEEK: Linux returns the byte and leaves it queued; a system that
+    // does not peek on a socketpair fails with EOPNOTSUPP.  Either way the
+    // byte is still there for the next recvmsg().
+    report(write(sv[0], "p", 1) == 1, "socketpair: queue one byte");
+    r = recv2(sv[1], in, 2, MSG_PEEK | MSG_DONTWAIT, &m, &c);
+    report((r == 1 && in[0] == 'p') || (r == -1 && errno == EOPNOTSUPP),
+           "socketpair: recvmsg(MSG_PEEK): the byte, or EOPNOTSUPP");
+    in[0] = 0;
+    r = recv2(sv[1], in, 2, 0, &m, &c);
+    report(r == 1 && in[0] == 'p', "socketpair: the byte is still there");
+
+    close(sv[0]);
+    r = recv2(sv[1], in, 8, 0, &m, &c);
+    report(r == 0, "socketpair: recvmsg() after the peer closed: 0");
+    r = send2(sv[1], "q", 1, MSG_NOSIGNAL);
+    report(r == -1 && errno == EPIPE, "socketpair: sendmsg() after the peer closed: EPIPE");
+    close(sv[1]);
+}
+
 int main()
 {
     test_udp();
     test_too_many_iovecs();
+    test_socketpair();
     printf("SUMMARY: %d tests, %d failures\n", tests, fails);
     return fails == 0 ? 0 : 1;
 }
