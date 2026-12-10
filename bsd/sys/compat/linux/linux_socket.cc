@@ -58,6 +58,7 @@
 #include <bsd/sys/compat/linux/linux.h>
 #include <bsd/sys/compat/linux/linux_socket.h>
 #include <bsd/sys/compat/linux/linux_netlink.h>
+#include <osv/stubbing.hh>
 
 #define __NEED_sa_family_t
 #include <bits/alltypes.h>
@@ -911,65 +912,129 @@ linux_recvfrom(int s, void* buf, size_t len, int flags,
 	return (0);
 }
 
-/*
- * Check the control messages of a sendmsg() on a BSD socket.  None is
- * translated for these sockets, so a malformed one fails with EINVAL, as on
- * Linux, and a well-formed one with EOPNOTSUPP rather than being dropped
- * without a word.  A buffer too short for one header holds none (Linux ping
- * passes a non-NULL msg_control with msg_controllen 0).
- */
-static int
-linux_check_cmsgs(int s, const struct msghdr *msg)
-{
-	const char *base = (const char *)msg->msg_control;
-	size_t len = msg->msg_controllen;
-	size_t off = 0;
-	struct file *fp;
-	bool is_socket;
-	int error;
-
-	if (base == NULL || len < sizeof(struct cmsghdr))
-		return (0);
-	/* A descriptor that is not a socket fails first, as on Linux. */
-	error = fget(s, &fp);
-	if (error)
-		return (error);
-	is_socket = file_type(fp) == DTYPE_SOCKET;
-	fdrop(fp);
-	if (!is_socket)
-		return (ENOTSOCK);
-	/* The same walk as Linux's for_each_cmsghdr() and CMSG_OK(). */
-	while (off + sizeof(struct cmsghdr) <= len) {
-		const struct cmsghdr *cmsg = (const struct cmsghdr *)(base + off);
-		if (cmsg->cmsg_len < sizeof(struct cmsghdr) ||
-		    cmsg->cmsg_len > len - off)
-			return (EINVAL);
-		off += _ALIGN(cmsg->cmsg_len);
-	}
-	return (EOPNOTSUPP);
-}
-
 int
 linux_sendmsg(int s, struct msghdr* msg, int flags, ssize_t* bytes)
 {
-	/*
-	 * Work on a copy: linux_sendit() replaces msg_name with a kernel
-	 * address it frees, and the caller's msghdr must not change.
-	 */
-	struct msghdr m = *msg;
+#if 0
+	struct cmsghdr *cmsg;
+	struct mbuf *control;
+	struct iovec *iov;
+	socklen_t datalen;
+	struct bsd_sockaddr *sa;
+	sa_family_t sa_family;
+	void *data;
+#endif
+
 	int error;
 
-	if ((u_int)m.msg_iovlen > UIO_MAXIOV)
-		return (EMSGSIZE);
-	error = linux_check_cmsgs(s, &m);
+	/*
+	 * Some Linux applications (ping) define a non-NULL control data
+	 * pointer, but a msg_controllen of 0, which is not allowed in the
+	 * FreeBSD system call interface.  NULL the msg_control pointer in
+	 * order to handle this case.  This should be checked, but allows the
+	 * Linux ping to work.
+	 */
+	if (msg->msg_control != NULL && msg->msg_controllen == 0)
+		msg->msg_control = NULL;
+
+	/* FIXME: Translate msg control */
+	assert(msg->msg_control == NULL);
+
+	error = linux_to_bsd_msghdr(msg);
 	if (error)
 		return (error);
 
-	error = linux_to_bsd_msghdr(&m);
-	if (error)
-		return (error);
+	/* FIXME: OSv - cmsgs translation is done credentials and rights,
+	   we ignore those in OSv. */
+#if 0
+	if ((ptr_cmsg = LINUX_CMSG_FIRSTHDR(&linux_msg)) != NULL) {
+		error = kern_getsockname(td, args->s, &sa, &datalen);
+		if (error)
+			goto bad;
+		sa_family = sa->sa_family;
+		free(sa, M_SONAME);
 
-	return (linux_sendit(s, &m, flags, NULL, bytes));
+		error = ENOBUFS;
+		cmsg = malloc(CMSG_HDRSZ, M_TEMP, M_WAITOK | M_ZERO);
+		control = m_get(M_WAIT, MT_CONTROL);
+		if (control == NULL)
+			goto bad;
+
+		do {
+			error = copyin(ptr_cmsg, &linux_cmsg,
+			    sizeof(struct l_cmsghdr));
+			if (error)
+				goto bad;
+
+			error = EINVAL;
+			if (linux_cmsg.cmsg_len < sizeof(struct l_cmsghdr))
+				goto bad;
+
+			/*
+			 * Now we support only SCM_RIGHTS and SCM_CRED,
+			 * so return EINVAL in any other cmsg_type
+			 */
+			cmsg->cmsg_type =
+			    linux_to_bsd_cmsg_type(linux_cmsg.cmsg_type);
+			cmsg->cmsg_level =
+			    linux_cmsg.cmsg_level;
+			if (cmsg->cmsg_type linux_sendmsg== -1
+			    || cmsg->cmsg_level != SOL_SOCKET)
+				goto bad;
+
+			/*
+			 * Some applications (e.g. pulseaudio) attempt to
+			 * send ancillary data even if the underlying protocol
+			 * doesn't support it which is not allowed in the
+			 * FreeBSD system call interface.
+			 */
+			if (sa_family != AF_UNIX)
+				continue;
+
+			data = LINUX_CMSG_DATA(ptr_cmsg);
+			datalen = linux_cmsg.cmsg_len - L_CMSG_HDRSZ;
+
+			switch (cmsg->cmsg_type)
+			{
+			case SCM_RIGHTS:
+				break;
+
+			case SCM_CREDS:
+				data = &cmcred;
+				datalen = sizeof(cmcred);
+
+				/*
+				 * The lower levels will fill in the structure
+				 */
+				bzero(data, datalen);
+				break;
+			}
+
+			cmsg->cmsg_len = CMSG_LEN(datalen);
+
+			error = ENOBUFS;
+			if (!m_append(control, CMSG_HDRSZ, (c_caddr_t)cmsg))
+				goto bad;
+			if (!m_append(control, datalen, (c_caddr_t)data))
+				goto bad;
+		} while ((ptr_cmsg = LINUX_CMSG_NXTHDR(&linux_msg, ptr_cmsg)));
+
+		if (m_length(control, NULL) == 0) {
+			m_freem(control);
+			control = NULL;
+		}
+	}
+#endif
+
+	error = linux_sendit(s, msg, flags, NULL, bytes);
+
+#if 0
+bad:
+	free(iov);
+	if (cmsg)
+		free(cmsg);
+#endif
+	return (error);
 }
 
 struct linux_recvmsg_args {
@@ -983,50 +1048,156 @@ struct linux_recvmsg_args {
 int
 linux_recvmsg(int s, struct msghdr *msg, int flags, ssize_t* bytes)
 {
-	/*
-	 * Work on a copy, so the caller's msg_control survives: no ancillary
-	 * data is ever received on a BSD socket, and the caller is told so
-	 * with msg_controllen 0.
-	 */
-	struct msghdr m = *msg;
+#if 0
+	socklen_t datalen, outlen;
+	struct mbuf *control = NULL;
+	struct mbuf **controlp;
+	caddr_t outbuf;
+	void *data;
+	int error, i, fd, fds, *fdp;
+#endif
 	int error;
-
-	if ((u_int)m.msg_iovlen > UIO_MAXIOV)
-		return (EMSGSIZE);
-	error = linux_to_bsd_msghdr(&m);
+	error = linux_to_bsd_msghdr(msg);
 	if (error)
 		return (error);
 
-	if (m.msg_name) {
-		error = linux_to_bsd_sockaddr((struct bsd_sockaddr *)m.msg_name,
-		    m.msg_namelen);
+	if (msg->msg_name) {
+		error = linux_to_bsd_sockaddr((struct bsd_sockaddr *)msg->msg_name,
+		    msg->msg_namelen);
 		if (error)
-			return (error);
+			goto bad;
 	}
 
-	error = kern_recvit(s, &m, NULL, bytes);
+	assert(msg->msg_control == NULL);
+
+	error = kern_recvit(s, msg, NULL, bytes);
 	if (error)
-		return (error);
+		goto bad;
 
-	error = bsd_to_linux_msghdr(&m);
+	error = bsd_to_linux_msghdr(msg);
 	if (error)
-		return (error);
+		goto bad;
 
-	if (m.msg_name) {
-		error = bsd_to_linux_sockaddr((struct bsd_sockaddr *)m.msg_name);
+	if (msg->msg_name) {
+		error = bsd_to_linux_sockaddr((struct bsd_sockaddr *)msg->msg_name);
 		if (error)
-			return (error);
+			goto bad;
 	}
-	if (m.msg_name && m.msg_namelen > 2) {
-		error = linux_sa_put((bsd_osockaddr*)m.msg_name);
+	if (msg->msg_name && msg->msg_namelen > 2) {
+		error = linux_sa_put((bsd_osockaddr*)msg->msg_name);
 		if (error)
-			return (error);
+			goto bad;
 	}
 
-	msg->msg_namelen = m.msg_namelen;
-	msg->msg_flags = m.msg_flags;
-	msg->msg_controllen = 0;
-	return (0);
+	//TODO: Implement handling of ancillary data - see http://www.masterraghu.com/subjects/np/introduction/unix_network_programming_v1.3/ch14lev1sec6.html
+	if (msg->msg_controllen != 0) {
+		WARN_ONCE("linux_recvmsg: ignoring ancillary data (control message)!\n");
+	}
+	assert(msg->msg_control == NULL);
+
+#if 0
+	if (control) {
+		linux_cmsg = malloc(L_CMSG_HDRSZ, M_TEMP, M_WAITOK | M_ZERO);
+
+		msg.msg_control = mtod(control, struct cmsghdr *);
+		msg.msg_controllen = control->m_hdr.mh_len;
+
+		cm = CMSG_FIRSTHDR(&msg);
+
+		while (cm != NULL) {
+			linux_cmsg->cmsg_type =
+			    bsd_to_linux_cmsg_type(cm->cmsg_type);
+			linux_cmsg->cmsg_level =
+			    bsd_to_linux_sockopt_level(cm->cmsg_level);
+			if (linux_cmsg->cmsg_type == -1
+			    || cm->cmsg_level != SOL_SOCKET)
+			{
+				error = EINVAL;
+				goto bad;
+			}
+
+			data = CMSG_DATA(cm);
+			datalen = (caddr_t)cm + cm->cmsg_len - (caddr_t)data;
+
+			switch (cm->cmsg_type)
+			{
+			case SCM_RIGHTS:
+				if (args->flags & LINUX_MSG_CMSG_CLOEXEC) {
+					fds = datalen / sizeof(int);
+					fdp = data;
+					for (i = 0; i < fds; i++) {
+						fd = *fdp++;
+						(void)kern_fcntl(td, fd,
+						    F_SETFD, FD_CLOEXEC);
+					}
+				}
+				break;
+
+			case SCM_CREDS:
+				/*
+				 * Currently LOCAL_CREDS is never in
+				 * effect for Linux so no need to worry
+				 * about sockcred
+				 */
+				if (datalen != sizeof(*cmcred)) {
+					error = EMSGSIZE;
+					goto bad;
+				}
+				cmcred = (struct cmsgcred *)data;
+				bzero(&linux_ucred, sizeof(linux_ucred));
+				linux_ucred.pid = cmcred->cmcred_pid;
+				linux_ucred.uid = cmcred->cmcred_uid;
+				linux_ucred.gid = cmcred->cmcred_gid;
+				data = &linux_ucred;
+				datalen = sizeof(linux_ucred);
+				break;
+			}
+
+			if (outlen + LINUX_CMSG_LEN(datalen) >
+			    linux_msg.msg_controllen) {
+				if (outlen == 0) {
+					error = EMSGSIZE;
+					goto bad;
+				} else {
+					linux_msg.msg_flags |=
+					    LINUX_MSG_CTRUNC;
+					goto out;
+				}
+			}
+
+			linux_cmsg->cmsg_len = LINUX_CMSG_LEN(datalen);
+
+			error = copyout(linux_cmsg, outbuf, L_CMSG_HDRSZ);
+			if (error)
+				goto bad;
+			outbuf += L_CMSG_HDRSZ;
+
+			error = copyout(data, outbuf, datalen);
+			if (error)
+				goto bad;
+
+			outbuf += LINUX_CMSG_ALIGN(datalen);
+			outlen += LINUX_CMSG_LEN(datalen);
+
+			cm = CMSG_NXTHDR(&msg, cm);
+		}
+	}
+
+out:
+	linux_msg.msg_controllen = outlen;
+	error = copyout(&linux_msg, PTRIN(args->msg), sizeof(linux_msg));
+
+bad:
+	free(iov);
+	if (control != NULL)
+		m_freem(control);
+	if (linux_cmsg != NULL)
+		free(linux_cmsg);
+#endif
+
+bad:
+
+	return (error);
 }
 
 int

@@ -224,10 +224,7 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
 
 	sock_d("recvmsg(fd=%d, msg=..., flags=0x%x)", fd, flags);
 
-	// A socketpair(AF_LOCAL) end (af_local.cc), else a network socket.
-	error = recvmsg_af_local(fd, msg, flags, &bytes);
-	if (error == ENOTSOCK)
-		error = linux_recvmsg(fd, msg, flags, &bytes);
+	error = linux_recvmsg(fd, msg, flags, &bytes);
 	if (error) {
 		sock_d("recvmsg() failed, errno=%d", error);
 		errno = error;
@@ -286,10 +283,7 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 
 	sock_d("sendmsg(fd=%d, msg=..., flags=0x%x)", fd, flags)
 
-	// A socketpair(AF_LOCAL) end (af_local.cc), else a network socket.
-	error = sendmsg_af_local(fd, msg, flags, &bytes);
-	if (error == ENOTSOCK)
-		error = linux_sendmsg(fd, (struct msghdr *)msg, flags, &bytes);
+	error = linux_sendmsg(fd, (struct msghdr *)msg, flags, &bytes);
 	if (error) {
 		sock_d("sendmsg() failed, errno=%d", error);
 		errno = error;
