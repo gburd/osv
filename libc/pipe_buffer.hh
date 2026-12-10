@@ -15,15 +15,26 @@
 #include <osv/mutex.h>
 #include <osv/condvar.h>
 #include <osv/file.h>
+#include <fs/fs.hh>
+#include <vector>
 
 struct pipe_buffer {
 private:
     static constexpr size_t max_buf = 8192;
 public:
+    // Files passed with SCM_RIGHTS travel with the byte they were sent with.
+    using rights = std::vector<fileref>;
     pipe_buffer() = default;
     pipe_buffer(const pipe_buffer&) = delete;
     int read(uio* data, bool nonblock);
     int write(uio* data, bool nonblock);
+    // read() and write() that also carry passed files.  A write takes its
+    // own references to @files, which go with the bytes it queues first.  A read that reaches those
+    // bytes stops at their end, so one read returns the files of at most
+    // one write, in *@files; with @files null they are dropped, as a plain
+    // read() drops them on Linux.
+    int read(uio* data, bool nonblock, rights* files);
+    int write(uio* data, bool nonblock, const rights& files);
     int read_events();
     int write_events();
     void detach_sender();
@@ -37,8 +48,17 @@ private:
     int read_events_unlocked();
     int write_events_unlocked();
 private:
+    // Passed files and the stream positions (counted in bytes ever written)
+    // [pos, end) of the bytes they came with, oldest first.
+    struct rights_record {
+        uint64_t pos;
+        uint64_t end;
+        rights files;
+    };
     mutex mtx;
     std::deque<char> q;
+    uint64_t read_pos = 0;   // stream position of q.front()
+    std::deque<rights_record> passed;
     struct file *receiver = nullptr;
     struct file *sender = nullptr;
     std::atomic<unsigned> refs = {};
