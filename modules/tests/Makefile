@@ -301,6 +301,9 @@ internal-api-tests += tst-fork-lock-noalloc.so
 internal-api-tests += tst-reaper-unblocked.so
 tests += tst-uid.so
 
+ifeq ($(arch),aarch64)
+tests += tst-aarch64-dc-cvau.so
+endif
 ifeq ($(arch),x64)
 tests += tst-x64-unhandled-vector.so
 internal-api-tests += tst-x64-unhandled-vector.so
