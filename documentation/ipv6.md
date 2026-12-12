@@ -26,6 +26,10 @@ conf/base.mk), while the Makefile does not, so the kernel fails to link.
 With the option off, no IPv6 code is compiled in and `socket(AF_INET6, ...)`
 fails with EAFNOSUPPORT.
 
+It stays off by default because part of neighbor discovery still runs
+without a lock: the Duplicate Address Detection queue, and the address
+flags word it shares with the state under nd6_mtx (see "Locking" below).
+
 ## Static configuration
 
 The --ip, --defaultgw, and --nameserver loader options accept IPv6 addresses,
@@ -72,7 +76,11 @@ prefix list and the state hanging off them under one mutex, nd6_mtx
 (bsd/sys/netinet6/nd6.h), which the timer, Router Advertisement processing,
 address configuration, interface detach, and the ioctl and sysctl readers
 take.  nd6.h gives the lock order.  The Duplicate Address Detection queue in
-nd6_nbr.cc is not under it, and is still unlocked.
+nd6_nbr.cc is not under it, and is still unlocked.  So is the address flags
+word, ia6_flags: DAD in nd6_nbr.cc, in6_update_ifa() and the
+SIOCSIFINFO_FLAGS ioctl modify it without nd6_mtx, so an update under
+nd6_mtx (IN6_IFF_DETACHED, IN6_IFF_DEPRECATED) can lose a concurrent DAD
+update of the same word, or be lost to one.
 
 ## Known limitations
 
