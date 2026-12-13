@@ -203,7 +203,7 @@ ifneq ($(MAKECMDGOALS),menuconfig)
 ifeq (,$(wildcard $(out)/gen/config/kernel_conf.mk))
     $(info Generating default kernel configuration file)
 endif
-$(shell make -f conf/Makefile -j1 mode=$(mode) arch=$(arch) config 1>/dev/null)
+$(shell make -f conf/Makefile -j1 mode=$(mode) arch=$(arch) config $(if $(filter command line,$(origin conf_fork)),conf_fork=$(conf_fork)) 1>/dev/null)
 ifneq ($(filter-out 0,$(.SHELLSTATUS)),)
     $(error Generating the kernel configuration failed: make -f conf/Makefile config)
 endif
@@ -1106,6 +1106,9 @@ objects += arch/$(arch)/firmware.o
 objects += arch/$(arch)/hypervisor.o
 objects += arch/$(arch)/interrupt.o
 objects += arch/$(arch)/clone.o
+# core/fork_arena.o is linked in every build: with conf_fork=0 it only
+# provides the no-op fork_kernel_heap_push/pop that libc and BSD code call.
+objects += core/fork_arena.o
 ifeq ($(conf_fork),1)
 objects += arch/$(arch)/fork.o
 endif
