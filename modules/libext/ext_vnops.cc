@@ -190,6 +190,7 @@ static bool      ra_shutdown;        // ext_ra_stop() asked the workers to exit
 static ra_job    ra_jobq[RA_QUEUE];  // FIFO, so a drain waits only for older jobs
 static unsigned  ra_jobq_head;       // oldest queued job
 static unsigned  ra_jobq_n;          // jobs queued
+static unsigned long ra_proof_armed, ra_proof_served; // A/B proof build only
 
 struct ext_vdata {
     int ref_count;
@@ -593,6 +594,7 @@ static void ext_prefetch_worker(void *)
 // slot is ever armed and every read takes the direct path.
 void ext_ra_start()
 {
+    kprintf("RA_PROOF start RA_WORKERS=%u\n", RA_WORKERS);
     for (unsigned i = 0; i < RA_WORKERS; i++) {
         struct thread *td;
         if (kthread_add(ext_prefetch_worker, nullptr, nullptr, &td, 0, 0,
@@ -609,6 +611,8 @@ void ext_ra_start()
 // exit; this returns once the last one has.
 void ext_ra_stop()
 {
+    kprintf("RA_PROOF workers=%u armed=%lu served=%lu\n", ra_nworkers, ra_proof_armed,
+            __atomic_load_n(&ra_proof_served, __ATOMIC_RELAXED));
     pthread_mutex_lock(&ra_pool_mtx);
     ra_shutdown = true;
     pthread_cond_broadcast(&ra_job_cv);
@@ -640,6 +644,7 @@ static void ext_arm_slot(ext_vdata *vdata, unsigned slot, uint64_t off,
     vdata->win_state[slot] = RA_FILLING;
     vdata->win_len[slot] = 0;
     vdata->inflight++;
+    ra_proof_armed++;
     ra_job &j = ra_jobq[(ra_jobq_head + ra_jobq_n++) % RA_QUEUE];
     j.vdata = vdata;
     j.slot = slot;
@@ -817,6 +822,7 @@ ext_read(vnode_t *vp, struct file *fp, uio_t *uio, int ioflag)
                 off + read_amt <= win_start + wlen) {
                 size_t rel = (size_t)(off - win_start);
                 ext_serve_from_slot(vdata, uio, slot, rel, read_amt, off);
+                __atomic_fetch_add(&ra_proof_served, 1, __ATOMIC_RELAXED);
                 // Slide the ring forward and top up windows ahead.
                 ext_ring_refill(vdata, off + read_amt, fsize, fs, vp->v_ino);
                 mutex_unlock(&vdata->ra_lock);
