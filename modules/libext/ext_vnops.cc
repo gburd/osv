@@ -612,7 +612,7 @@ void ext_ra_start()
 void ext_ra_stop()
 {
     kprintf("RA_PROOF workers=%u armed=%lu served=%lu\n", ra_nworkers, ra_proof_armed,
-            __atomic_load_n(&ra_proof_served, __ATOMIC_RELAXED));
+            ra_proof_served);
     pthread_mutex_lock(&ra_pool_mtx);
     ra_shutdown = true;
     pthread_cond_broadcast(&ra_job_cv);
@@ -822,7 +822,7 @@ ext_read(vnode_t *vp, struct file *fp, uio_t *uio, int ioflag)
                 off + read_amt <= win_start + wlen) {
                 size_t rel = (size_t)(off - win_start);
                 ext_serve_from_slot(vdata, uio, slot, rel, read_amt, off);
-                __atomic_fetch_add(&ra_proof_served, 1, __ATOMIC_RELAXED);
+                ra_proof_served++; // one reader thread in the bench
                 // Slide the ring forward and top up windows ahead.
                 ext_ring_refill(vdata, off + read_amt, fsize, fs, vp->v_ino);
                 mutex_unlock(&vdata->ra_lock);
