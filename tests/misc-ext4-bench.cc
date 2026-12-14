@@ -13,9 +13,20 @@
 // storage. It is filesystem-agnostic: point --dir at an ext mount for the ext4
 // numbers, or at a zfs/rofs mount for a cross-fs comparison.
 //
-// Boot (ext4 second disk mounted at /data):
-//   scripts/run.py --second-disk-image ./ext_images/ext4.img
-//     --execute='--mount-fs=ext,/dev/vblk1,/data /tests/misc-ext4-bench.so /data'
+// Usage: misc-ext4-bench.so [dir [total [bs [mode]]]]
+//   mode "all" (default) writes, reads back with an integrity check, reads 4K
+//   blocks at random offsets, and removes the file.  "write" only writes the
+//   file (with fsync) and keeps it; "read" reads an existing file: a timed
+//   sequential pass, the random 4K reads, then an untimed sequential pass at
+//   the same block size that checks every byte.  Use "write" and "read" in two
+//   boots for a cold read: the guest keeps no ext4 file data in memory, and with
+//   --block-device-cache none neither does the host.
+//
+// Boot on an fs=ext image (the file goes on the ext4 root, in /tmp):
+//   scripts/run.py --block-device-cache none
+//     -e '/tests/misc-ext4-bench.so /tmp 0x200000000 131072 write'
+//   scripts/run.py --block-device-cache none
+//     -e '/tests/misc-ext4-bench.so /tmp 0x200000000 65536 read'
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -29,6 +40,7 @@
 #include <random>
 #include <algorithm>
 #include <cstdint>
+#include <string>
 
 using clk = std::chrono::steady_clock;
 
@@ -44,6 +56,42 @@ static char pattern_byte(uint64_t offset)
     return char(((offset / 8) >> (8 * (offset % 8))) & 0xff);
 }
 
+// Fill buf[0..n) with the pattern for file offset `off`, a word at a time
+// where the offset is word aligned: a per-byte loop would cap the benchmark
+// at the CPU's speed rather than the file system's.
+static void pattern_fill(char *buf, uint64_t off, size_t n)
+{
+    size_t i = 0;
+    for (; i < n && (off + i) % 8; i++)
+        buf[i] = pattern_byte(off + i);
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w = (off + i) / 8;
+        char b[8];
+        for (int k = 0; k < 8; k++)
+            b[k] = char((w >> (8 * k)) & 0xff);
+        memcpy(buf + i, b, 8);
+    }
+    for (; i < n; i++)
+        buf[i] = pattern_byte(off + i);
+}
+
+// Return the index of the first byte of buf[0..n) that does not match the
+// pattern for file offset `off`, or n if all match.
+static size_t pattern_check(const char *buf, uint64_t off, size_t n)
+{
+    std::vector<char> want(std::min(n, (size_t)65536));
+    for (size_t i = 0; i < n; i += want.size()) {
+        size_t m = std::min(want.size(), n - i);
+        pattern_fill(want.data(), off + i, m);
+        if (memcmp(buf + i, want.data(), m)) {
+            for (size_t k = 0; k < m; k++)
+                if (buf[i + k] != want[k])
+                    return i + k;
+        }
+    }
+    return n;
+}
+
 // Write `total` bytes to `path` in `bs`-sized chunks; return MB/s.
 static double bench_write(const char *path, size_t total, size_t bs, bool do_fsync)
 {
@@ -57,8 +105,7 @@ static double bench_write(const char *path, size_t total, size_t bs, bool do_fsy
         // Absolute-offset pattern so a sequential read can verify integrity
         // regardless of chunk size / read-ahead window boundaries.
         size_t chunk = std::min(bs, total - written);
-        for (size_t i = 0; i < chunk; i++)
-            buf[i] = pattern_byte(written + i);
+        pattern_fill(buf.data(), written, chunk);
         ssize_t n = write(fd, buf.data(), chunk);
         if (n != (ssize_t)chunk) { perror("write"); close(fd); return -1; }
         written += n;
@@ -86,14 +133,12 @@ static double bench_read_seq(const char *path, size_t total, size_t bs, bool ver
             return -1;
         }
         if (verify) {
-            for (ssize_t i = 0; i < n; i++) {
-                char expect = pattern_byte(rd + i);
-                if (buf[i] != expect) {
-                    fprintf(stderr, "verify: byte %zu is %d, want %d\n",
-                            rd + i, (unsigned char)buf[i], (unsigned char)expect);
-                    close(fd);
-                    return -2;
-                }
+            size_t i = pattern_check(buf.data(), rd, n);
+            if (i < (size_t)n) {
+                fprintf(stderr, "verify: byte %zu is %d, want %d\n", rd + i,
+                        (unsigned char)buf[i], (unsigned char)pattern_byte(rd + i));
+                close(fd);
+                return -2;
             }
         }
         rd += n;
@@ -132,14 +177,42 @@ int main(int argc, char **argv)
     // Sizes: modest by default so it runs on small images; override via argv.
     size_t total = (argc > 2) ? strtoull(argv[2], nullptr, 0) : (64UL << 20); // 64 MiB
     size_t bs = (argc > 3) ? strtoull(argv[3], nullptr, 0) : (128UL << 10);   // 128 KiB
+    std::string mode = (argc > 4) ? argv[4] : "all";
 
     if (!bs || total < 4096) { fprintf(stderr, "invalid sizes\n"); return 1; }
+    if (mode != "all" && mode != "write" && mode != "read") {
+        fprintf(stderr, "invalid mode %s: want all, write or read\n", mode.c_str());
+        return 1;
+    }
 
     char path[512];
     snprintf(path, sizeof(path), "%s/bench.dat", dir);
 
-    fprintf(stderr, "ext4-bench: dir=%s total=%zuMiB bs=%zuKiB\n",
-            dir, total >> 20, bs >> 10);
+    fprintf(stderr, "ext4-bench: dir=%s total=%zuMiB bs=%zuKiB mode=%s\n",
+            dir, total >> 20, bs >> 10, mode.c_str());
+
+    if (mode == "write") {
+        double w = bench_write(path, total, bs, /*fsync=*/true);
+        fprintf(stderr, "RESULT seq_write_fsync %.1f MB/s\n", w);
+        fprintf(stderr, "ext4-bench done\n");
+        return w > 0 ? 0 : 1;
+    }
+
+    if (mode == "read") {
+        struct stat st;
+        if (stat(path, &st) != 0 || (size_t)st.st_size < total) {
+            fprintf(stderr, "read: %s is missing or shorter than %zu bytes\n", path, total);
+            return 1;
+        }
+        double rs = bench_read_seq(path, total, bs);
+        double rr = bench_read_rand(path, total, 4096, 4096);
+        double rv = bench_read_seq(path, total, bs, /*verify=*/true);
+        fprintf(stderr, "RESULT seq_read        %.1f MB/s\n", rs);
+        fprintf(stderr, "RESULT rand_read_4k    %.1f MB/s\n", rr);
+        fprintf(stderr, "RESULT seq_read_verify %s\n", rv > 0 ? "ok" : "mismatch");
+        fprintf(stderr, "ext4-bench done\n");
+        return (rs > 0 && rr > 0 && rv > 0) ? 0 : 1;
+    }
 
     double w   = bench_write(path, total, bs, /*fsync=*/true);
     double rs  = bench_read_seq(path, total, bs, /*verify=*/true); // warm + integrity check
