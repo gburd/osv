@@ -751,23 +751,22 @@ ext_read(vnode_t *vp, struct file *fp, uio_t *uio, int ioflag)
     }
     uint64_t read_amt = std::min(fsize - uio->uio_offset, (uint64_t)uio->uio_resid);
 
-    // Read-ahead.  A single-iovec read that fits inside one window and
-    // continues the previous read of the file (or starts at offset 0 of a file
-    // not read yet) is served from the ring, which is kept RA_WINDOWS windows
-    // ahead.  Any other read drops the ring and goes the direct path below, so
-    // random reads do not pay for windows they never use.  A read that spans
-    // two windows also goes the direct path.
+    // Read-ahead.  A single-iovec read of at most one window that continues
+    // the previous read of the file (or starts at offset 0 of a file not read
+    // yet) is served from the ring, which is kept RA_WINDOWS windows ahead.
+    // Any other read drops the ring and goes the direct path below, so random
+    // reads do not pay for windows they never use.  A continuing read that
+    // crosses a window boundary also goes the direct path, but keeps the ring.
     ext_vdata *vdata = (ext_vdata *)vp->v_data;
-    if (vdata && uio->uio_iovcnt == 1 && read_amt <= RA_WINDOW &&
-        (uio->uio_offset / RA_WINDOW) ==
-            ((uio->uio_offset + read_amt - 1) / RA_WINDOW)) {
+    if (vdata && uio->uio_iovcnt == 1 && read_amt <= RA_WINDOW) {
         uint64_t off = uio->uio_offset;
+        bool crosses = off / RA_WINDOW != (off + read_amt - 1) / RA_WINDOW;
         mutex_lock(&vdata->ra_lock);
 
-        if (off != vdata->ra_next) {
-            // Not a continuation: drop the ring, and let the next read start
-            // it if that read continues this one.
-            if (vdata->ring_active) {
+        if (off != vdata->ra_next || crosses) {
+            // A read that does not continue the previous one drops the ring;
+            // the next read starts it again if that read continues this one.
+            if (off != vdata->ra_next && vdata->ring_active) {
                 ext_ra_invalidate(vdata);
             }
             vdata->ra_next = off + read_amt;
