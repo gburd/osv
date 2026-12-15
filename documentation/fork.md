@@ -43,6 +43,9 @@ fork() to those who require it.
   the child thread that program's driver; a successful `execve()` never returns,
   as on Linux. The thread returns to the main address space and the child's
   address space is freed. The parent is a separate thread and is unaffected.
+  The exec'd program keeps the child's view of the file descriptors: closing
+  one it inherited, or one it never had, leaves the parent's open, and the
+  descriptors it opens are closed when the parent reaps it.
 
 - **`waitpid()` / `wait4()` / `wait()`.** The parent reaps a child's exit status
   (Linux-encoded, use `WIFEXITED`/`WEXITSTATUS`). `WNOHANG` is supported.
@@ -54,7 +57,15 @@ fork() to those who require it.
 
 - **`_exit()` / `exit()` in a child** ends only that child "process" (thread /
   app) and records its status for the parent, rather than shutting down the
-  whole unikernel (which is what a top-level `exit()` still does).
+  whole unikernel (which is what a top-level `exit()` still does).  In a
+  program a child exec'd, `exit()` in the main thread records the status and
+  ends that thread as a return from `main()` does: the program ends, and the
+  parent's `waitpid()` returns, once its other threads have ended too (a
+  joinable thread nobody joins keeps it waiting, as after a return from
+  `main()`).  `exit()` in another thread of an exec'd program still shuts
+  down OSv.  As everywhere in OSv, `exit()` neither runs the handlers
+  `atexit()` registered nor flushes stdio streams: data a program leaves in a
+  `FILE` buffer is lost.
 
 ## What does NOT work (and why)
 
