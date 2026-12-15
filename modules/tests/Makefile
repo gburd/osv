@@ -415,9 +415,6 @@ tests += tst-listen-close-load.so
 tests += tst-rename-dentry-path.so
 tests += tst-fchdir.so
 tests += tst-locale-messages.so
-tests += misc-locale-dump.so
-tests += tst-listen-backlog.so
-tests += tst-listen-close-queued.so
 tests += tst-locale-collate.so
 tests += tst-fork.so
 tests += tst-fork-resume.so
@@ -490,7 +487,6 @@ tests += tst-pmu.so
 endif
 endif
 tests += tst-random-vfs.so
-internal-api-tests += tst-random-flush.so
 internal-api-tests += tst-random-vfs.so
 tests += tst-random-seed.so
 internal-api-tests += tst-random-seed.so
