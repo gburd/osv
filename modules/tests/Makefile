@@ -263,6 +263,8 @@ tests += misc-idle-spin.so
 internal-api-tests += misc-idle-spin.so
 tests += tst-uid.so
 tests += tst-ipv6-nd6-race.so
+tests += tst-sched-overshoot.so
+internal-api-tests += tst-sched-overshoot.so
 
 ifeq ($(arch),aarch64)
 tests += tst-aarch64-dc-cvau.so
