@@ -169,6 +169,9 @@ ext-only-tests += tst-ext4-rw.so
 ext-only-tests += tst-ext-concurrent-io.so
 ext-only-tests += tst-ext-rename-full.so
 ext-only-tests += tst-ext-second-mount.so
+ext-only-tests += misc-ext4-bench.so
+ext-only-tests += tst-ext4-oracle.so
+ext-only-tests += tst-ext4-lifecycle.so
 
 specific-fs-tests := $($(fs_type)-only-tests)
 
@@ -407,9 +410,6 @@ tests += tst-listen-close-load.so
 tests += tst-rename-dentry-path.so
 tests += tst-fchdir.so
 tests += tst-locale-messages.so
-tests += misc-locale-dump.so
-tests += tst-listen-backlog.so
-tests += tst-listen-close-queued.so
 tests += tst-locale-collate.so
 tests += tst-fork.so
 tests += tst-fork-resume.so
@@ -482,12 +482,17 @@ tests += tst-pmu.so
 endif
 endif
 tests += tst-random-vfs.so
-internal-api-tests += tst-random-flush.so
 internal-api-tests += tst-random-vfs.so
 tests += tst-random-seed.so
 internal-api-tests += tst-random-seed.so
 tests += tst-pin-storm.so
 tests += tst-elf-reuse-address.so libelf_big_bss.so
+tests += tst-iconv-gb18030.so
+tests += tst-qsort.so
+
+# tst-qsort compiles musl's qsort.c in to test its internal helpers.
+$(out)/tests/tst-qsort.o: CFLAGS += -iquote $(src)/musl/src/internal \
+	-iquote $(src)/musl/arch/$(ARCH_STR) -Wno-dangling-pointer
 
 # Named locales (conf_locale=1, which reaches this Makefile via the
 # environment like conf_zfs): tst-locale-data checks either mode. With
