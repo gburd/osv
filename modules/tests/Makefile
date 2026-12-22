@@ -310,6 +310,7 @@ tests += misc-idle-spin.so
 tests += misc-fd-lookup.so
 internal-api-tests += misc-idle-spin.so
 tests += tst-uid.so
+tests += tst-clearenv.so
 tests += tst-ipv6-nd6-race.so
 internal-api-tests += tst-fork-lock-noalloc.so
 internal-api-tests += tst-reaper-unblocked.so
