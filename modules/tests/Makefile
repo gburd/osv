@@ -353,6 +353,7 @@ tests += misc-tcp-syncache-flood.so
 tests += tst-umount-vget.so
 tests += tst-signalfd.so
 tests += tst-fstat-special.so
+tests += lib-fork-atfork.so
 tests += tst-locale-builtin.so
 tests += tst-locale-ctype.so
 tests += misc-ctype-dump.so
@@ -367,6 +368,11 @@ tests += tst-rename-dentry-path.so
 tests += tst-fchdir.so
 tests += tst-locale-messages.so
 tests += tst-locale-collate.so
+tests += tst-fork.so
+tests += tst-fork-resume.so
+tests += tst-fork-atfork.so
+tests += tst-execve.so
+tests += payload-exit7.so
 internal-api-tests += tst-random-flush.so
 tests += tst-umount-release.so
 internal-api-tests += tst-umount-release.so
@@ -377,6 +383,7 @@ tests += tst-blk-inflight.so
 internal-api-tests += tst-blk-inflight.so
 tests += tst-pagecache-ptes.so
 internal-api-tests += tst-pagecache-ptes.so
+tests += tst-fork-pthread-self.so
 
 # tst-pmu calls the kernel's x64 PMU readout, which only conf_pmu=1 builds.
 ifeq ($(arch),x64)
