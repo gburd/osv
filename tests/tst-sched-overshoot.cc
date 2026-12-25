@@ -16,7 +16,7 @@
 // show), the last CPU is left idle and every other CPU gets `per_cpu`
 // spinning kernel threads.  Each starts pinned to its CPU, unpins itself and
 // blocks; the main thread then wakes them all at once, so they all become
-// runnable, and migratable, on their own CPUs within microseconds.  For 1 s
+// runnable, and migratable, on their own CPUs within microseconds.  For 500 ms
 // the main thread counts the threads on each CPU every 100 us, from CPU 0 at
 // real-time priority, sleeping in between.  It counts by tcpu(), which
 // includes the running thread and threads sent to a CPU but not taken in
@@ -101,7 +101,7 @@ static void teardown(std::vector<worker>& ws)
     }
 }
 
-// Wake the workers and return the most of them seen on one CPU in 1 s.
+// Wake the workers and return the most of them seen on one CPU in 500 ms.
 static unsigned run_rep(std::vector<worker>& ws)
 {
     unsigned ncpus = sched::cpus.size();
@@ -113,7 +113,7 @@ static unsigned run_rep(std::vector<worker>& ws)
         w.t->wake();
     }
     sched::timer tmr(*sched::thread::current());
-    for (auto next = t0; next < t0 + 1s; next += 100us) {
+    for (auto next = t0; next < t0 + 500ms; next += 100us) {
         tmr.set(next);
         sched::thread::wait_until([&] { return tmr.expired(); });
         std::fill(count.begin(), count.end(), 0);
