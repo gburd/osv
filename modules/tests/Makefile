@@ -477,6 +477,7 @@ tests += tst-fork-realloc-foreign.so
 internal-api-tests += tst-fork-realloc-foreign.so
 tests += tst-fork-dlopen.so
 internal-api-tests += tst-fork-dlopen.so
+tests += tst-mprotect-none.so
 internal-api-tests += tst-random-flush.so
 tests += tst-umount-release.so
 internal-api-tests += tst-umount-release.so
