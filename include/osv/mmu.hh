@@ -326,10 +326,12 @@ template <typename OutputFunc>
 inline
 void virt_to_phys(void* vaddr, size_t len, OutputFunc out)
 {
-    // VMA-mapped pages (below phys_mem) may be physically non-contiguous;
-    // walk page-by-page to produce correct scatter-gather segments.
+    // VMA-mapped pages (below phys_mem) and large malloc() blocks may be
+    // physically non-contiguous; walk page-by-page to produce correct
+    // scatter-gather segments.
     bool page_walk = (CONF_memory_debug && vaddr >= debug_base) ||
                      (static_cast<char*>(vaddr) < phys_mem) ||
+                     in_large_malloc_area(vaddr) ||
                      (CONF_fork && stack_window::contains(vaddr));
     if (page_walk) {
         while (len) {
