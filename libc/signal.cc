@@ -1018,7 +1018,7 @@ public:
     int set(int which, const struct itimerval *new_value,
             struct itimerval *old_value);
     int get(int which, struct itimerval *curr_value);
-    void cancel_this_thread();
+    void cancel_thread(sched::thread *t);
 #if CONF_fork
     void release(process_key key);
 #endif
@@ -1036,8 +1036,6 @@ private:
                  bi::member_hook<itimer_entry, bi::set_member_hook<>,
                                  &itimer_entry::armed_hook>> _armed;
 };
-
-static __thread bool t_owns_itimer;
 
 static process_key current_process()
 {
@@ -1153,7 +1151,6 @@ int itimers::set(int which, const struct itimerval *new_value,
             e.pid = pid;
             if (!in_handler) {
                 e.owner_tid = sched::thread::current()->id();
-                t_owns_itimer = true;
             }
             _armed.insert(e);
             if (!_started) {
@@ -1183,24 +1180,24 @@ int itimers::get(int which, struct itimerval *curr_value)
     return 0;
 }
 
-// Cancel the current process's timers that the current thread armed.
-void itimers::cancel_this_thread()
+// Cancel the timers that the thread armed.  The thread is being destroyed,
+// by a thread that may belong to another process, so look for its id in
+// every process's timers; a thread id names one thread in the whole system.
+void itimers::cancel_thread(sched::thread *t)
 {
-    if (!t_owns_itimer) {
+    // If no thread has armed a timer yet, this one did not.
+    if (!_started) {
         return;
     }
-    t_owns_itimer = false;
-    unsigned me = sched::thread::current()->id();
+    unsigned tid = t->id();
     WITH_LOCK(_mutex) {
-        auto it = _by_process.find(current_process());
-        if (it == _by_process.end()) {
-            return;
-        }
-        for (auto &e : it->second->t) {
-            if (e.owner_tid == me) {
-                disarm(e);
-                e.interval = std::chrono::nanoseconds::zero();
-                e.owner_tid = 0;
+        for (auto &p : _by_process) {
+            for (auto &e : p.second->t) {
+                if (e.owner_tid == tid) {
+                    disarm(e);
+                    e.interval = std::chrono::nanoseconds::zero();
+                    e.owner_tid = 0;
+                }
             }
         }
         _cond.wake_one();
@@ -1291,9 +1288,9 @@ static itimers g_itimers;
 
 } // anonymous namespace
 
-void cancel_this_thread_alarm()
+void cancel_thread_alarm(sched::thread *t)
 {
-    g_itimers.cancel_this_thread();
+    g_itimers.cancel_thread(t);
 }
 
 #if CONF_fork
