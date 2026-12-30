@@ -1344,15 +1344,17 @@ void reclaimer::_shrinker_loop(size_t target, std::function<bool ()> hard)
 void reclaimer::_do_reclaim()
 {
     ssize_t target;
-    bool had_waiters, again = false;
+    bool had_waiters;
     emergency_alloc_level = 1;
 
     while (true) {
         WITH_LOCK(free_page_ranges_lock) {
-            if (!again) {
+            // wake() does nothing while this thread is running, and
+            // wake_waiters() may leave some waiters behind.  Do not sleep
+            // while there are any.
+            if (!_oom_blocked.has_waiters()) {
                 _blocked.wait(free_page_ranges_lock);
             }
-            again = false;
             target = bytes_until_normal();
             had_waiters = _oom_blocked.has_waiters();
         }
@@ -1384,7 +1386,6 @@ void reclaimer::_do_reclaim()
                     if (had_waiters) {
                         oom();
                     }
-                    again = true;
                 }
             }
 
