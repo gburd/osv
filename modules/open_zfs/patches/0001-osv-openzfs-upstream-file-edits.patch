@@ -231,7 +231,7 @@ index 22f9be7..29044e1 100644
  	if (zfs_arc_evict_threads == 0) {
  		/*
  		 * Compute number of threads we want to use for eviction.
-@@ -4757,5 +4775,74 @@ arc_reduce_target_size(uint64_t to_free)
+@@ -4757,5 +4775,86 @@ arc_reduce_target_size(uint64_t to_free)
  	return (to_free);
  }
  
@@ -260,29 +260,36 @@ index 22f9be7..29044e1 100644
 +uint64_t
 +arc_reduce_target_size_noshrink(uint64_t to_free)
 +{
++	uint64_t asize = aggsum_value(&arc_sums.arcstat_size);
 +	uint64_t c = arc_c;
 +	if (c > arc_c_min) {
-+		uint64_t asize = aggsum_value(&arc_sums.arcstat_size);
 +		c = MIN(c, MAX(asize, arc_c_min));
 +		to_free = MIN(to_free, c - arc_c_min);
 +		arc_c = c - to_free;
-+		if (asize > arc_c) {
-+			mutex_enter(&arc_evict_lock);
-+			arc_evict_needed = B_TRUE;
-+			mutex_exit(&arc_evict_lock);
-+			zthr_wakeup(arc_evict_zthr);
-+		}
 +	} else {
 +		to_free = 0;
++	}
++
++	/*
++	 * As in arc_reduce_target_size(), request eviction whether or not the
++	 * target moved: the ARC can be far over a target that is already at
++	 * arc_c_min.
++	 */
++	if (asize > arc_c) {
++		mutex_enter(&arc_evict_lock);
++		arc_evict_needed = B_TRUE;
++		mutex_exit(&arc_evict_lock);
++		zthr_wakeup(arc_evict_zthr);
 +	}
 +	return (to_free);
 +}
 +
 +/*
 + * OSv: synchronous hard-mode shrink.  Lower the target and kick eviction the
-+ * same way arc_reduce_target_size_noshrink() does, then block until the
-+ * requested amount has actually been evicted, as the Linux and FreeBSD
-+ * shrinkers do with arc_wait_for_eviction(to_free, B_FALSE, B_FALSE).
++ * same way arc_reduce_target_size_noshrink() does, then block until to_free
++ * bytes, or the whole excess over the target if that is less, have actually
++ * been evicted, or until the evict thread finds nothing more to evict.  An
++ * excess below zfs_max_recordsize is evicted without waiting for it.
 + * Called only from the hard-mode ARC shrinker, which runs in OSv's dedicated
 + * reclaimer thread when allocations are blocked; that thread may block here
 + * because it can allocate from the emergency pool, the same reasoning by which
@@ -292,12 +299,17 @@ index 22f9be7..29044e1 100644
 +arc_reduce_target_size_shrink_sync(uint64_t to_free)
 +{
 +	uint64_t asize_before = aggsum_value(&arc_sums.arcstat_size);
-+	uint64_t requested = arc_reduce_target_size_noshrink(to_free);
++	(void) arc_reduce_target_size_noshrink(to_free);
++	uint64_t c = arc_c;
 +
-+	if (requested == 0)
++	if (asize_before <= c)
 +		return (0);
 +
-+	arc_wait_for_eviction(requested, B_FALSE, B_FALSE);
++	/*
++	 * Wait for the excess over the target, not for the amount by which the
++	 * target moved, which is 0 once it is at arc_c_min.
++	 */
++	arc_wait_for_eviction(MIN(to_free, asize_before - c), B_FALSE, B_FALSE);
 +
 +	uint64_t asize_after = aggsum_value(&arc_sums.arcstat_size);
 +	return (asize_before > asize_after ?
@@ -306,7 +318,7 @@ index 22f9be7..29044e1 100644
 +
  /*
   * Determine if the system is under memory pressure and is asking
-@@ -7982,6 +8043,18 @@ arc_set_limits(uint64_t allmem)
+@@ -7982,6 +8055,18 @@ arc_set_limits(uint64_t allmem)
  	/* Set min cache to 1/32 of all memory, or 32MB, whichever is more. */
  	arc_c_min = MAX(allmem / 32, 2ULL << SPA_MAXBLOCKSHIFT);
  
