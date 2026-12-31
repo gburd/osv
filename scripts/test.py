@@ -20,6 +20,7 @@ import tests.test_uid as test_uid
 import tests.test_numa_l2 as test_numa_l2
 import tests.test_fork_arc_evict as test_fork_arc_evict
 import tests.test_sched_overshoot as test_sched_overshoot
+import tests.test_lowmem as test_lowmem
 
 from operator import attrgetter
 from tests.testing import *
@@ -443,6 +444,7 @@ if __name__ == "__main__":
     test_numa_l2.set_arch(cmdargs.arch)
     test_fork_arc_evict.set_arch(cmdargs.arch)
     test_sched_overshoot.set_arch(cmdargs.arch)
+    test_lowmem.set_arch(cmdargs.arch)
 
     disabled_list.extend(cmdargs.disabled_list)
     main()
