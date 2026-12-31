@@ -34,8 +34,12 @@
 #include <thread>
 
 #include <osv/align.hh>
+#include <osv/kernel_config_fork.h>
 #include <osv/mempool.hh>
 #include <osv/sched.hh>
+#if CONF_fork
+#include <osv/fork_arena.hh>
+#endif
 
 using namespace std::chrono_literals;
 
@@ -399,6 +403,11 @@ static int test_prefetched()
 
 int main(int argc, char **argv)
 {
+#if CONF_fork
+    // The fork arena keeps freed memory for later allocations.  Here free()
+    // must give it back to the kernel.
+    fork_arena::kernel_heap_scope kernel_heap;
+#endif
     setbuf(stdout, nullptr);
     if (dl_iterate_phdr(copy_program, nullptr) != 1) {
         printf("lowmem: program not found\n");
