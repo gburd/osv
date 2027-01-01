@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <memory>
 #include <osv/sched.hh>
+#include <osv/mmu.hh>
 #include <osv/mutex.h>
 #include <osv/condvar.h>
 #include <osv/app.hh>
@@ -140,6 +141,16 @@ pid_t wait_child(pid_t pid, int *status, int options)
     }
     // not reached
     return -1;
+}
+
+// The last use of child address space @as is gone (mmu::as_release): free its
+// memory, then drop the reference the retirement holds.  Runs on the thread
+// that dropped the use: the reaper disposing the child's thread, or execve()
+// once it has left the child's stack.
+extern "C" void fork_retire_address_space(mmu::address_space *as)
+{
+    mmu::destroy_address_space(as);
+    mmu::as_put(as);
 }
 
 } // namespace fork

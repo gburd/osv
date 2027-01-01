@@ -162,6 +162,11 @@ struct address_space {
     pt_element<4> _top;       // storage for the synthetic entry (child only)
     phys pt_root;             // phys of PML4 page (CR3 value); 0 == arch root
     bool is_kernel;
+    // Lifetime (see as_hold() in mmu.hh).  users: threads in this AS plus
+    // callers keeping its memory mapped; the last one retires it.  refs: the
+    // object, one for the fork bookkeeping and one dropped at retirement.
+    std::atomic<long> users{0};
+    std::atomic<long> refs{2};
 
     // Storage owned by a child AS.
     std::unique_ptr<vma_list_type> owned_vmas;
@@ -660,6 +665,142 @@ address_space *clone_address_space(address_space *parent)
     child_pagecache_mappings(child, pagecache::inherit_mappings);
     return child;
 }
+
+// --- fork COW page-table teardown ------------------------------------------
+//
+// Recursively free a child's private app-range subtree.  Intermediate tables
+// are always freed (they were allocated fresh for the child).  Leaf 4K pages
+// are freed only if they are the child's PRIVATE copy (writable, non-COW);
+// COW / read-only leaves are shared with the parent and left intact.
+static void free_child_pt_level0(pt_element<0> *pt)
+{
+    for (unsigned i = 0; i < pte_per_page; i++) {
+        pt_element<0> e = pt[i];
+        if (e.empty()) continue;
+        if (e.writable() && !pte_is_cow(e) && !e.sw_bit(pte_shared) &&
+                !e.sw_bit(pte_pagecache)) {
+            // Child's own COW-copied private page: free it.  (pte_shared pages
+            // are jointly-owned stack/MAP_SHARED frames -- never free them.)
+            memory::free_page(phys_to_virt(e.addr()));
+        }
+        // else: shared (COW, read-only, or pte_shared) -- leave the frame.
+    }
+    memory::free_page(pt);
+}
+
+static void free_child_large_pages(address_space *as, vma &v); // after page_allocator
+
+template<int N>
+static void free_child_pt_level(pt_element<N> *pt);
+
+template<>
+void free_child_pt_level<1>(pt_element<1> *pt)
+{
+    for (unsigned i = 0; i < pte_per_page; i++) {
+        pt_element<1> e = pt[i];
+        if (e.empty() || e.large()) continue;   // large: free_child_large_pages
+        free_child_pt_level0(phys_cast<pt_element<0>>(e.next_pt_addr()));
+    }
+    memory::free_page(pt);
+}
+template<>
+void free_child_pt_level<2>(pt_element<2> *pt)
+{
+    for (unsigned i = 0; i < pte_per_page; i++) {
+        pt_element<2> e = pt[i];
+        if (e.empty() || e.large()) continue;
+        free_child_pt_level<1>(phys_cast<pt_element<1>>(e.next_pt_addr()));
+    }
+    memory::free_page(pt);
+}
+
+void destroy_address_space(address_space *as)
+{
+    if (!as || as == &kernel_as) {
+        return;
+    }
+    // Free the child's private page tables for the application slots (1..127)
+    // and the PML4 page.  Kernel slots (0, 128..511) are shared and must NOT
+    // be freed.  For leaf 4K pages: free only the child's PRIVATE copies
+    // (writable, non-COW) -- COW/read-only leaves are still shared with the
+    // parent and must be left alone.
+    phys pml4_phys = as->top ? as->top->next_pt_addr() : 0;
+    if (pml4_phys) {
+        // Unregister the child's page-cache PTEs (and leave them empty) before
+        // their page-table pages are freed; the cache owns those pages.
+        child_pagecache_mappings(as, pagecache::release_mappings);
+        for (auto &v : *as->vmas) {
+            free_child_large_pages(as, v);
+        }
+        auto pml4 = phys_cast<pt_element<3>>(pml4_phys);
+        for (unsigned slot = pml4_app_first; slot <= pml4_app_last; slot++) {
+            pt_element<3> e3 = pml4[slot];
+            if (e3.empty() || e3.large()) continue;
+            free_child_pt_level<2>(phys_cast<pt_element<2>>(e3.next_pt_addr()));
+        }
+        memory::free_page(phys_to_virt(pml4_phys));
+    }
+    // Dispose the child's own vma objects (the clones built in
+    // clone_address_space, plus the vma_list edge markers).  ~vma is a no-op
+    // for the base/anon case; for a file_vma it deletes the page_allocator and
+    // releases the fileref this child took in clone_address_space -- so the
+    // file-backed clone does not leak its file reference.  (This also closes
+    // the pre-existing anon_vma + edge-marker leak.)  ~vma touches no global
+    // list, so disposing here is safe.
+    if (as->owned_vmas) {
+        as->owned_vmas->clear_and_dispose([](vma *v) { delete v; });
+    }
+    // The object goes with its last reference.
+}
+
+// Defined in libc/process/fork.cc: frees what a retired child address space
+// still owns (its memory, timers and signal table) and drops its reference.
+extern "C" void fork_retire_address_space(address_space *as);
+
+void as_hold(address_space *as)
+{
+    if (as && as != &kernel_as) {
+        as->users.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool as_try_hold(address_space *as)
+{
+    if (!as || as == &kernel_as) {
+        return true;
+    }
+    long n = as->users.load(std::memory_order_relaxed);
+    do {
+        if (n == 0) {
+            return false;
+        }
+    } while (!as->users.compare_exchange_weak(n, n + 1, std::memory_order_acquire,
+                                              std::memory_order_relaxed));
+    return true;
+}
+
+void as_release(address_space *as)
+{
+    if (as && as != &kernel_as &&
+            as->users.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        fork_retire_address_space(as);
+    }
+}
+
+void as_get(address_space *as)
+{
+    if (as && as != &kernel_as) {
+        as->refs.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void as_put(address_space *as)
+{
+    if (as && as != &kernel_as &&
+            as->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete as;
+    }
+}
 #endif // CONF_fork
 
 // A mutex serializing modifications to the high part of the page table
@@ -831,6 +972,48 @@ struct page_allocator {
     virtual bool unmap(void *addr, uintptr_t offset, hw_ptep<1> ptep) = 0;
     virtual ~page_allocator() {}
 };
+
+#if CONF_fork
+// Free the 2 MB pages a child mapped in vma @v.  The fork splits every 2 MB
+// page it inherits (clone_pt_level<1>), so a 2 MB leaf in a child was faulted
+// in by the child itself.  Whether its frame belongs to the mapping is the
+// page provider's answer, the same one munmap uses: anonymous memory (and a
+// private file copy) yes; shm, io_uring rings and shared anonymous memory no.
+static void free_child_large_pages(address_space *as, vma &v)
+{
+    page_allocator *ops = v.page_ops();
+    if (!ops) {
+        return;
+    }
+    auto pml4 = phys_cast<pt_element<3>>(as->top->next_pt_addr());
+    const uintptr_t pud_sz = uintptr_t(1) << 30, pgd_sz = uintptr_t(1) << 39;
+    uintptr_t va = align_up(v.start(), huge_page_size);
+    while (va + huge_page_size <= v.end()) {
+        void *p = reinterpret_cast<void*>(va);
+        unsigned slot = pt_index(p, 3);
+        pt_element<3> e3 = pml4[slot];
+        if (slot < pml4_app_first || slot > pml4_app_last || e3.empty() || e3.large()) {
+            va = align_down(va, pgd_sz) + pgd_sz;
+            continue;
+        }
+        pt_element<2> e2 = phys_cast<pt_element<2>>(e3.next_pt_addr())[pt_index(p, 2)];
+        if (e2.empty() || e2.large()) {
+            va = align_down(va, pud_sz) + pud_sz;
+            continue;
+        }
+        auto pd = phys_cast<pt_element<1>>(e2.next_pt_addr());
+        auto ptep = hw_ptep<1>::force(&pd[pt_index(p, 1)]);
+        pt_element<1> e1 = ptep.read();
+        if (!e1.empty() && e1.large()) {
+            void *frame = phys_to_virt(e1.addr());
+            if (ops->unmap(frame, va - v.start(), ptep)) {
+                memory::free_huge_page(frame, huge_page_size);
+            }
+        }
+        va += huge_page_size;
+    }
+}
+#endif
 
 unsigned long all_vmas_size()
 {
