@@ -1042,8 +1042,8 @@ public:
 // Find the single (if any) vma which contains the given address.
 // The complexity is logarithmic in the number of vmas in vma_list.
 static inline vma_list_type::iterator
-find_intersecting_vma(uintptr_t addr) {
-    auto vma = vma_list.lower_bound(addr, addr_compare());
+find_intersecting_vma_in(vma_list_type &vmas, uintptr_t addr) {
+    auto vma = vmas.lower_bound(addr, addr_compare());
     if (vma->start() == addr) {
         return vma;
     }
@@ -1052,8 +1052,13 @@ find_intersecting_vma(uintptr_t addr) {
     if (addr >= vma->start() && addr < vma->end()) {
         return vma;
     } else {
-        return vma_list.end();
+        return vmas.end();
     }
+}
+
+static inline vma_list_type::iterator
+find_intersecting_vma(uintptr_t addr) {
+    return find_intersecting_vma_in(vma_list, addr);
 }
 
 // Find the list of vmas which intersect a given address range. Because the
@@ -1779,6 +1784,88 @@ static void vm_sigbus(uintptr_t addr, exception_frame* ef)
     osv::handle_mmap_fault(addr, SIGBUS, BUS_ADRERR, ef);
 }
 
+// --- fork COW write-fault resolver ----------------------------------------
+#if CONF_fork
+//
+// Walk the CURRENT address space's page tables to the 4K leaf for `addr`,
+// returning a pointer to the leaf pt_element table + the index, or nullptr if
+// there is no present 4K leaf (empty entry or a large page).  The walk takes no
+// lock of its own.  Its callers hold the address space's vmas_mutex, and the
+// page-table pages of the vma range are freed only under that lock held for
+// write or when the address space is destroyed.  handle_cow_write_fault() and
+// write_fault_needs_cow_lock() share this so the walk is written once.
+static pt_element<0> *walk_to_leaf(uintptr_t addr, unsigned &i0_out)
+{
+    // current_pt_root() returns the synthetic top (level-4) entry; follow it to
+    // the PML4 page (level-3 entries) and walk down to the 4K leaf (level 0).
+    pt_element<4> *top = current_pt_root();
+    if (top->empty()) return nullptr;
+    auto pml4 = phys_cast<pt_element<3>>(top->next_pt_addr());
+    unsigned i3 = pt_index(reinterpret_cast<void*>(addr), 3); // PML4 index
+    pt_element<3> e3 = pml4[i3];
+    if (e3.empty() || e3.large()) return nullptr;
+    auto pdpt = phys_cast<pt_element<2>>(e3.next_pt_addr());
+    unsigned i2 = pt_index(reinterpret_cast<void*>(addr), 2);
+    pt_element<2> e2 = pdpt[i2];
+    if (e2.empty() || e2.large()) return nullptr;
+    auto pd = phys_cast<pt_element<1>>(e2.next_pt_addr());
+    unsigned i1 = pt_index(reinterpret_cast<void*>(addr), 1);
+    pt_element<1> e1 = pd[i1];
+    if (e1.empty() || e1.large()) return nullptr; // 2 MB pages are not COW here
+    auto pt = phys_cast<pt_element<0>>(e1.next_pt_addr());
+    i0_out = pt_index(reinterpret_cast<void*>(addr), 0);
+    return pt;
+}
+
+// Does the current AS hold a resident, private copy-on-write leaf at `addr`
+// that handle_cow_write_fault() would copy?  A page-cache leaf is resolved by
+// the vma's own fault path (the page cache unregisters the slot, or promotes a
+// MAP_SHARED page), not copied.
+static bool write_fault_needs_cow_lock(uintptr_t addr)
+{
+    unsigned i0;
+    pt_element<0> *pt = walk_to_leaf(addr, i0);
+    if (!pt) return false;
+    pt_element<0> e0 = pt[i0];
+    if (e0.empty()) return false;
+    return pte_is_cow(e0) && !e0.sw_bit(pte_pagecache);
+}
+
+// Walk the CURRENT address space's page table to the leaf PTE for `addr`.  If
+// it is a copy-on-write page (write-protected + cow bit, set by
+// clone_address_space), allocate a fresh page, copy the shared page's contents
+// into it, and install it writable in this AS only -- so the faulting side
+// (parent or child) gets its own private copy.  Returns true if it handled a
+// COW fault.
+static bool handle_cow_write_fault(uintptr_t addr)
+{
+    unsigned i0;
+    pt_element<0> *pt = walk_to_leaf(addr, i0);
+    if (!pt) return false;
+    pt_element<0> e0 = pt[i0];
+    if (e0.empty()) return false;
+    if (!pte_is_cow(e0)) return false;
+    // A page-cache page: copying it here would leave the page cache holding
+    // &pt[i0] as a mapping of its page, and the next drop of that page would
+    // clear this process's private copy.  The vma fault path handles it.
+    if (e0.sw_bit(pte_pagecache)) return false;
+
+    // Copy the shared page into a fresh private page.
+    void *shared = phys_to_virt(e0.addr());
+    void *priv = memory::alloc_page();
+    memcpy(priv, shared, page_size);
+
+    // Install the private page writable, clearing the cow bit, in THIS AS only.
+    pt_element<0> npte = make_leaf_pte(hw_ptep<0>::force(&pt[i0]),
+                                       virt_to_phys(priv), perm_rwx);
+    npte = pte_mark_cow(npte, false);
+    npte.set_writable(true);
+    pt[i0] = npte;
+    mmu::flush_tlb_all();
+    return true;
+}
+#endif // CONF_fork
+
 void vm_fault(uintptr_t addr, exception_frame* ef)
 {
     trace_mmu_vm_fault(addr, ef->get_error());
@@ -1800,6 +1887,66 @@ void vm_fault(uintptr_t addr, exception_frame* ef)
     // The signal reports the faulting address itself, as on Linux.
     uintptr_t fault_addr = addr;
     addr = align_down(addr, mmu::page_size);
+
+#if CONF_fork
+    // Resolve against the CURRENT thread's address space (child AS after fork,
+    // else AS0).  A COW write fault copies the page privately for this side.
+    address_space *as = kernel_address_space();
+    {
+        auto t = sched::thread::current();
+        if (t && t->address_space()) {
+            as = t->address_space();
+        }
+    }
+
+    // First handle a copy-on-write write fault (fork private mappings): the
+    // page is present but write-protected with the cow bit -- copy it.
+    bool cow_raced;
+    do {
+        if (mmu::is_page_fault_write(ef->get_error())) {
+            PREVENT_STACK_PAGE_FAULT
+            WITH_LOCK(as->vmas_mutex->for_write()) {
+                // A COW page in a vma that does not allow the write (it was
+                // read-only at the fork, or mprotect()ed since) is a SIGSEGV
+                // below, not a copy.  A COW page outside every vma (kernel
+                // memory in an application slot) is resolved as before.
+                auto v = find_intersecting_vma_in(*as->vmas, addr);
+                if ((v == as->vmas->end() || !access_fault(*v, ef->get_error())) &&
+                        handle_cow_write_fault(addr)) {
+                    trace_mmu_vm_fault_ret(addr, ef->get_error());
+                    return;
+                }
+            }
+        }
+
+        cow_raced = false;
+        WITH_LOCK(as->vmas_mutex->for_read()) {
+            // A fork may have COW-protected the leaf again since we checked it
+            // (another thread resolved the first COW fault, then a fork ran).
+            // vma->fault() must not see a COW leaf: for a private file mapping
+            // it would replace this AS's written private page with the file's
+            // bytes.  The fork holds the lock for write, so this check is
+            // stable while we hold it for read.
+            auto vma = find_intersecting_vma_in(*as->vmas, addr);
+            bool denied = vma != as->vmas->end() && access_fault(*vma, ef->get_error());
+            if (!denied && mmu::is_page_fault_write(ef->get_error()) &&
+                    write_fault_needs_cow_lock(addr)) {
+                cow_raced = true;
+                continue;
+            }
+            if (vma == as->vmas->end() || denied) {
+                // As in the path without fork: an empty marker at an edge of
+                // the address space maps nothing.
+                bool mapped = vma != as->vmas->end() && addr < vma->end();
+                vm_sigsegv(fault_addr, mapped ? SEGV_ACCERR : SEGV_MAPERR, ef);
+                trace_mmu_vm_fault_sigsegv(addr, ef->get_error(), "slow");
+                return;
+            }
+            vma->fault(fault_addr, ef);
+        }
+    } while (cow_raced);
+    trace_mmu_vm_fault_ret(addr, ef->get_error());
+#else // !CONF_fork -- original single-address-space fault path
     WITH_LOCK(vma_list_mutex.for_read()) {
         auto vma = find_intersecting_vma(addr);
         // find_intersecting_vma() can also return one of the empty markers
@@ -1814,6 +1961,7 @@ void vm_fault(uintptr_t addr, exception_frame* ef)
         vma->fault(fault_addr, ef);
     }
     trace_mmu_vm_fault_ret(addr, ef->get_error());
+#endif // CONF_fork
 }
 
 vma::vma(addr_range range, unsigned perm, unsigned flags, bool map_dirty, page_allocator *page_ops)
