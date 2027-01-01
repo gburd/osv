@@ -385,6 +385,7 @@ tests += tst-fork-pagecache-ptes.so
 internal-api-tests += tst-fork-pagecache-ptes.so
 tests += tst-fork-pthread-self.so
 tests += tst-fork-nested.so
+tests += tst-fork-shared-ro.so
 internal-api-tests += tst-random-flush.so
 tests += tst-umount-release.so
 internal-api-tests += tst-umount-release.so
