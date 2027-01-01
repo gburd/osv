@@ -399,6 +399,12 @@ address_space *kernel_address_space();
 
 // Physical address of an address_space's page-table root (value for CR3).
 phys pt_root_phys(address_space *as);
+
+// Register a writable segment of a kernel module loaded into the application
+// VA slots (a filesystem driver from /usr/lib/fs, or a library it needs) so
+// it is SHARED verbatim, never copy-on-write, across every fork child address
+// space.  Called by the ELF loader for each writable PT_LOAD segment.
+void add_fork_shared_module_range(uintptr_t start, uintptr_t end);
 #endif // CONF_fork
 
 std::string procfs_maps();

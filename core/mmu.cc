@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <numeric>
 #include <set>
+#include <vector>
 
 #include <osv/kernel_config_memory_debug.h>
 #include <osv/kernel_config_lazy_stack.h>
@@ -219,6 +220,31 @@ pt_element<4> *current_pt_root()
         }
     }
     return kernel_pml4();
+}
+
+struct cow_range { uintptr_t start, end; };
+
+// ---- fork: writable segments of in-app-slot kernel modules -----------------
+//
+// The filesystem drivers OSv loads from /usr/lib/fs (libsolaris.so, libext.so
+// and the libraries they need, such as liblwext4.so) are kernel code, but they
+// are loaded into the application VA slots, which fork clones per child.
+// Their writable .data/.bss hold global filesystem state (lwext4's block cache
+// and superblock, ZFS's ARC hash table, their locks) that kernel threads in
+// AS0 and fork children calling into the filesystem must see as one copy.  A
+// child writing a COW-private copy of a block-cache tree root, while the nodes
+// it links stay shared, corrupts the tree for every other address space.  So
+// these ranges are SHARED (mapped verbatim, never COW) across every fork
+// address space, like the kernel's own .data.  The ELF loader records each
+// writable segment of such a module here (see file::load_segment()).  Modules
+// stay loaded for the life of the system, so the list only grows.
+static std::vector<cow_range> fork_shared_module_ranges;
+static mutex fork_shared_module_lock;
+
+void add_fork_shared_module_range(uintptr_t start, uintptr_t end)
+{
+    SCOPE_LOCK(fork_shared_module_lock);
+    fork_shared_module_ranges.push_back({start, end});
 }
 #endif // CONF_fork
 
