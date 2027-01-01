@@ -6,6 +6,7 @@
  */
 
 #include <osv/fork.hh>
+#include <osv/kernel_config_fork.h>
 #include <errno.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -17,6 +18,7 @@
 #include <osv/condvar.h>
 #include <osv/app.hh>
 #include "../libc.hh"
+
 
 // Arch hook (arch/<arch>/fork.cc): create a child thread that resumes in
 // fork()'s CALLER (at caller_ret, with caller_sp and the registers in
@@ -31,7 +33,6 @@ extern sched::thread *fork_thread(void *caller_ret, void *caller_sp,
 // after.  It does not run the child handlers (see documentation/fork.md).
 extern "C" void __osv_run_atfork_prepare();
 extern "C" void __osv_run_atfork_parent();
-
 namespace osv {
 namespace fork {
 
@@ -197,26 +198,44 @@ pid_t fork(void)
     }
     pid_t cpid = child->id();
 
+    // Give the child its OWN address space, a COW clone of the
+    // parent's.  Private writable mappings become copy-on-write in both parent
+    // and child; the kernel half of the page table is shared.  The child
+    // thread runs in this address space (its CR3 is loaded on context switch).
+    // The new address space starts with one reference for the fork
+    // bookkeeping, dropped by the cleanup below, and its first use is the
+    // child thread's.
+    mmu::address_space *child_as =
+        mmu::clone_address_space(sched::thread::current()->address_space());
+    child->set_address_space(child_as);
+
     // Register the child BEFORE starting it so a fast child->exit cannot race
     // ahead of the parent's bookkeeping.
     fork::register_child(cpid, parent);
 
     // Single cleanup, run by the thread reaper once the (detached) child has
-    // fully terminated: free the copied user stack, record a default status if
+    // fully terminated: free the copied user stack; record a default status if
     // the child fell off the end without exit() (real codes are recorded by
-    // exit()/execve() via fork::child_exited() before this runs), and finally
-    // dispose the child thread object itself.  Disposing is essential: the
-    // child thread holds a shared_ptr to its application_runtime (set at thread
-    // construction), and only destroying the thread releases that reference.
-    // Without it the top-level application's runtime never drops to zero, its
+    // exit()/execve() via fork::child_exited() before this runs); destroy the
+    // child's copy-on-write address space; and dispose the child thread object.
+    // Disposing is essential: the child thread holds a shared_ptr to its
+    // application_runtime (set at thread construction), and only destroying the
+    // thread releases it; without it the app runtime never drops to zero,
     // ~application_runtime never fires, application::join() blocks forever on
     // _terminated, and OSv hangs at shutdown instead of powering off.
-    child->set_cleanup([cpid, stack_to_free, child] {
+    child->set_cleanup([cpid, stack_to_free, child, child_as] {
+        // dispose() below destroys this closure; keep what follows it local.
+        mmu::address_space *as = child_as;
         fork::child_exited(cpid, 0);
         if (stack_to_free) {
             free(stack_to_free);
         }
+        // Disposing the thread drops its use of the child address space; if
+        // it was the last (the child did not exec), the address space is
+        // retired here.
         sched::thread::dispose(child);
+        // The fork bookkeeping's reference.
+        mmu::as_put(as);
     });
 
     child->start();
@@ -233,10 +252,9 @@ pid_t fork(void)
 extern "C"
 pid_t vfork(void)
 {
-    // On OSv the child already shares the parent's address space (the classic
-    // vfork contract of "child borrows the parent's memory until exec/_exit")
-    // is actually served more faithfully than fork's copy semantics.  Map to
-    // fork(); the shared-memory behavior matches vfork's documented contract.
+    // Map to fork(). A correct vfork() caller only calls execve() or _exit()
+    // in the child, so it cannot tell a copy-on-write child from one that
+    // borrows the parent's memory.
     // fork() is ::fork() here (an unqualified `fork` would resolve to the
     // osv::fork namespace brought in by `using namespace osv`).
     return ::fork();
