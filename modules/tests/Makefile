@@ -401,6 +401,8 @@ tests += tst-iconv-gb18030.so
 tests += tst-qsort.so
 tests += misc-lowmem.so
 internal-api-tests += misc-lowmem.so
+tests += misc-lowmem-break.so
+internal-api-tests += misc-lowmem-break.so
 
 # tst-qsort compiles musl's qsort.c in to test its internal helpers.
 $(out)/tests/tst-qsort.o: CFLAGS += -iquote $(src)/musl/src/internal \
