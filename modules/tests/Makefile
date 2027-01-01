@@ -307,6 +307,7 @@ tests += lib-namespace-reuse.so
 internal-api-tests += tst-namespace-reuse.so
 tests += misc-idle-spin.so
 internal-api-tests += misc-idle-spin.so
+tests += misc-abort-message.so
 tests += tst-uid.so
 tests += tst-clearenv.so
 tests += tst-ipv6-nd6-race.so
@@ -501,6 +502,8 @@ tests += tst-pin-storm.so
 tests += tst-elf-reuse-address.so libelf_big_bss.so
 tests += tst-iconv-gb18030.so
 tests += tst-qsort.so
+tests += misc-lowmem.so
+internal-api-tests += misc-lowmem.so
 
 # tst-qsort compiles musl's qsort.c in to test its internal helpers.
 $(out)/tests/tst-qsort.o: CFLAGS += -iquote $(src)/musl/src/internal \

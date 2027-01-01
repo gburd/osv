@@ -75,6 +75,11 @@ size_t arc_shrinker::request_memory(size_t s, bool hard)
     s = std::max(s, (16ul << 20));
     do {
         size_t r = (*arc_sized_adjust_fun)(s);
+        if (r == 0 && hard) {
+            // Only recently prefetched buffers may be left.  Rather drop
+            // these than run out of memory.
+            r = (*arc_lowmem_fun)(nullptr, 1);
+        }
         if (r == 0) {
             break;
         }
@@ -103,9 +108,9 @@ void bsd_shrinker_init(void)
 
         auto *_ee = (struct eventhandler_entry_generic *)ep;
 
-        if ((void *)_ee->func == (void *)arc_lowmem_fun) {
-            new arc_shrinker();
-        } else {
+        // register_shrinker_arc_funs() has already registered the ARC
+        // shrinker.
+        if ((void *)_ee->func != (void *)arc_lowmem_fun) {
             new bsd_shrinker(_ee);
         }
     }
@@ -121,8 +126,8 @@ extern "C" OSV_LIBSOLARIS_API void register_shrinker_arc_funs(
     size_t (*_arc_sized_adjust_fun)(int64_t)) {
     arc_lowmem_fun = _arc_lowmem_fun;
     arc_sized_adjust_fun = _arc_sized_adjust_fun;
-    // bsd_shrinker_init() runs at loader startup, before libsolaris.so is
-    // loaded, so it cannot find the arc_shrinker entry.  Register it here
-    // now that the function pointers are valid.
+    // This is the one place that registers the ARC shrinker, for both ZFS
+    // ports: OpenZFS registers no vm_lowmem handler, and bsd_shrinker_init()
+    // skips the BSD port's arc_lowmem().
     new arc_shrinker();
 }
