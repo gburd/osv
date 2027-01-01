@@ -29,6 +29,7 @@
 #include <osv/percpu-worker.hh>
 #include <osv/preempt-lock.hh>
 #include <osv/sched.hh>
+#include <osv/clock.hh>
 #include <algorithm>
 #include <osv/prio.hh>
 #include <stdlib.h>
@@ -1345,6 +1346,7 @@ void reclaimer::_do_reclaim()
 {
     ssize_t target;
     bool had_waiters;
+    osv::clock::uptime::time_point last_woken;
     emergency_alloc_level = 1;
 
     while (true) {
@@ -1382,10 +1384,17 @@ void reclaimer::_do_reclaim()
                 // If we could not wake any, there is nothing really we can do.
                 // A waiter that came after this pass started has not had a
                 // hard pass yet, so run one before giving up.
-                if (!_oom_blocked.wake_waiters()) {
-                    if (had_waiters) {
+                // A thread that was woken may still free memory for the
+                // others, so give up only if none was woken for a while.
+                auto now = osv::clock::uptime::now();
+                if (_oom_blocked.wake_waiters()) {
+                    last_woken = now;
+                } else if (had_waiters) {
+                    if (now - last_woken > std::chrono::seconds(1)) {
                         oom();
                     }
+                    _blocked.wait(&free_page_ranges_lock,
+                                  std::chrono::milliseconds(10));
                 }
             }
 
