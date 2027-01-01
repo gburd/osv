@@ -230,6 +230,17 @@ pt_element<4> *current_pt_root()
 
 // --- fork COW page-table clone --------------------------------------------
 //
+// Number of live fork-child address spaces.  A wait_record placed on a SHARED
+// kernel condvar/mutex is a stack local; with per-child same-VA private stacks,
+// that stack VA resolves to DIFFERENT physical pages in different address
+// spaces, so a thread in one AS that walks the queue and dereferences another
+// thread's stack-resident wait_record reads the wrong page.  When any child AS
+// is live, ANY thread's wait_record can be dereferenced cross-AS (the parent's
+// by a child, a child's by the parent), so wait_records must come from the
+// identity-mapped kernel heap (same VA->phys in every AS) -- see
+// fork_child_needs_heap_wait_record() and include/osv/wait_record.hh.
+std::atomic<int> live_child_address_spaces{0};
+
 // Recursively clone the child's copy of an application-range subtree of the
 // parent's page table, level by level, marking most private 4K leaf pages
 // copy-on-write.
@@ -616,6 +627,7 @@ address_space *clone_address_space(address_space *parent)
         cow_share_ranges = nullptr;
         cow_privatize_ranges = nullptr;
         cow_parent_vmas = nullptr;
+        live_child_address_spaces.fetch_add(1, std::memory_order_relaxed);
 
         // Any write-protection we applied to the parent's page tables above
         // must be made visible on all CPUs before the parent continues.
@@ -751,6 +763,7 @@ void destroy_address_space(address_space *as)
         as->owned_vmas->clear_and_dispose([](vma *v) { delete v; });
     }
     // The object goes with its last reference.
+    live_child_address_spaces.fetch_sub(1, std::memory_order_relaxed);
 }
 
 // Defined in libc/process/fork.cc: frees what a retired child address space
