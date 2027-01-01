@@ -38,6 +38,7 @@
 #include <osv/kernel_config_lazy_stack.h>
 #include <osv/kernel_config_lazy_stack_invariant.h>
 #include <osv/kernel_config_memory_jvm_balloon.h>
+#include <osv/pagecache.hh>
 
 // FIXME: Without this pragma, we get a lot of warnings that I don't know
 // how to explain or fix. For now, let's just ignore them :-(
@@ -222,7 +223,31 @@ pt_element<4> *current_pt_root()
     return kernel_pml4();
 }
 
+// --- fork COW page-table clone --------------------------------------------
+//
+// Recursively clone the child's copy of an application-range subtree of the
+// parent's page table, level by level, marking most private 4K leaf pages
+// copy-on-write.
+//
+// IMPORTANT (OSv has no user/kernel stack split): OSv runs kernel code on the
+// SAME stack the application uses.  A context switch (switch_to) writes to that
+// stack with interrupts disabled, and OSv forbids page faults in that context.
+// So we must NOT copy-on-write-protect any *stack* page -- write-protecting the
+// running thread's live stack would fault the very next stack push with irqs
+// off (assert(preemptable()) in page_fault).  The child already runs on its
+// own private copied stack (see fork_thread), so stack pages are simply shared
+// writable.  MAP_SHARED pages are likewise shared writable (sharing preserved).
+// These "share, don't COW" address ranges are passed in via cow_share_ranges.
 struct cow_range { uintptr_t start, end; };
+static const std::vector<cow_range> *cow_share_ranges;
+// Ranges (the FORKING thread's live stack) that must be PRIVATIZED into the
+// child: fresh private physical pages that byte-copy the parent's page, mapped
+// at the SAME VA in the child, writable and NOT COW (OSv runs kernel code with
+// irqs off on the app stack, so a COW write-fault there is illegal) and NOT
+// shared (so the child owns its stack and frees it on teardown).  This is what
+// lets the child resume on the parent's exact rsp/rbp (same-VA stack) while
+// having private stack memory -- see arch/x64/fork.cc.
+static const std::vector<cow_range> *cow_privatize_ranges;
 
 // ---- fork: writable segments of in-app-slot kernel modules -----------------
 //
@@ -245,6 +270,395 @@ void add_fork_shared_module_range(uintptr_t start, uintptr_t end)
 {
     SCOPE_LOCK(fork_shared_module_lock);
     fork_shared_module_ranges.push_back({start, end});
+}
+
+// Held by clone_address_space() while it uses any of the above.
+static mutex clone_ranges_lock;
+
+static bool addr_is_shared(uintptr_t va)
+{
+    if (!cow_share_ranges) return false;
+    for (auto &r : *cow_share_ranges) {
+        if (va >= r.start && va < r.end) return true;
+    }
+    return false;
+}
+
+static bool addr_is_privatize(uintptr_t va)
+{
+    if (!cow_privatize_ranges) return false;
+    for (auto &r : *cow_privatize_ranges) {
+        if (va >= r.start && va < r.end) return true;
+    }
+    return false;
+}
+
+// The parent's vma list while clone_address_space() walks its page tables,
+// under the same lock and lifetime as cow_share_ranges.
+static vma_list_type *cow_parent_vmas;
+static bool parent_vma_writable(uintptr_t va); // defined below
+
+// A leaf the parent maps copy-on-write at @ppte is about to be shared with a
+// fork child: it lies in a share range (a user-supplied thread stack that an
+// earlier fork saw as private memory).  An earlier child may still map its
+// frame, so clearing COW in place would let the parent's later writes reach
+// that child.  Give the parent a private copy of the page instead, with the
+// COW bit clear, as its own write fault would, and return the new PTE.
+// Other parent threads keep running during the fork, and a CPU may still hold
+// a TLB entry for the old frame, so the copy is installed and flushed at once:
+// otherwise one thread could write the copy while another still read the old
+// frame through its stale entry.  The old frame itself stays read-only.
+static pt_element<0> cow_break_for_share(pt_element<0> *ppte)
+{
+    pt_element<0> pte = *ppte;
+    void *priv = memory::alloc_page();
+    memcpy(priv, phys_to_virt(pte.addr()), page_size);
+    pt_element<0> npte = pte_mark_cow(pte, false);
+    npte.set_sw_bit(pte_shared, false);
+    npte.set_addr(virt_to_phys(priv), false);
+    *ppte = npte;
+    flush_tlb_all();
+    return npte;
+}
+
+// The parent must hold vma_list_mutex for write while this runs.  base_virt is
+// the virtual address that leaf entry 0 of this PT maps.
+static void clone_pt_level0(pt_element<0> *parent_pt, pt_element<0> *child_pt,
+                            uintptr_t base_virt)
+{
+    for (unsigned i = 0; i < pte_per_page; i++) {
+        pt_element<0> ppte = parent_pt[i];
+        if (ppte.empty()) {
+            child_pt[i] = make_empty_pte<0>();
+            continue;
+        }
+        uintptr_t va = base_virt + (uintptr_t)i * page_size;
+        if (ppte.sw_bit(pte_pagecache)) {
+            // A page-cache page (already read-only/COW for a private mapping,
+            // or a MAP_SHARED write-cache page): the child maps it as the
+            // parent does, and the page cache learns of the child's slot after
+            // the walk (see child_pagecache_mappings).  Never make it
+            // writable here: writes must reach the page cache through a fault.
+            child_pt[i] = ppte;
+        } else if (addr_is_privatize(va)) {
+            // Forking thread's live stack: give the child its OWN physical
+            // page (byte-copy of the parent's), mapped at the SAME VA, plain
+            // writable (no COW bit, no shared bit).  The parent's PTE is left
+            // untouched -- only the child diverges -- so the parent keeps
+            // writing its own stack with irqs off and never faults, and the
+            // child owns/frees this page on address-space teardown.
+            void *child_page = memory::alloc_page();
+            memcpy(child_page, phys_to_virt(ppte.addr()), page_size);
+            pt_element<0> pv = ppte;
+            if (pte_is_cow(pv)) {
+                pv = pte_mark_cow(pv, false);
+            }
+            pv.set_writable(true);
+            pv.set_addr(virt_to_phys(child_page), false);
+            child_pt[i] = pv;
+        } else if (addr_is_shared(va)) {
+            // Stack / MAP_SHARED page: must stay genuinely shared in both
+            // parent and child (never COW), so both sides see each other's
+            // writes to the same phys page.  A COW bit here is left from an
+            // earlier fork that found the page outside every share range (a
+            // user-supplied thread stack, say): clear it, and let the vma's
+            // protection decide whether the page is writable again.  Any other
+            // leaf keeps the parent's write permission, so a read-only shared
+            // mapping stays read-only on both sides.  Tag the child's copy
+            // pte_shared so teardown does not free the jointly-owned frame.
+            pt_element<0> sh = ppte;
+            if (pte_is_cow(sh)) {
+                sh = cow_break_for_share(&parent_pt[i]);
+                sh.set_writable(parent_vma_writable(va));
+            }
+            parent_pt[i] = sh;
+            sh.set_sw_bit(pte_shared, true);
+            child_pt[i] = sh;
+        } else if (ppte.writable() && !pte_is_cow(ppte)) {
+            // Private writable page: make it COW (write-protect + cow bit) in
+            // BOTH parent and child.
+            pt_element<0> cow = pte_mark_cow(ppte, true);
+            parent_pt[i] = cow;
+            child_pt[i] = cow;
+        } else {
+            // Read-only or already-COW private page: share the frame, COW in
+            // both address spaces.  Left read-only and not COW, a later
+            // mprotect(PROT_WRITE) by either side made it writable in place
+            // and that side's writes reached the other.  A write to it while
+            // the vma is read-only is refused by vm_fault before the copy.
+            pt_element<0> cow = pte_mark_cow(ppte, true);
+            parent_pt[i] = cow;
+            child_pt[i] = cow;
+        }
+    }
+}
+
+// clone_pt_level<N> for N in 1..2, carrying base_virt so leaf pages can be
+// tested against the share-ranges.  (gnu++14: no if constexpr, so explicit
+// specialization.)
+template<int N> void split_large_page(hw_ptep<N> ptep); // defined below
+template<> void split_large_page(hw_ptep<1> ptep);      // defined below
+template<int N>
+static void clone_pt_level(pt_element<N> *parent_pt, pt_element<N> *child_pt,
+                           uintptr_t base_virt);
+
+template<>
+void clone_pt_level<1>(pt_element<1> *parent_pt, pt_element<1> *child_pt,
+                       uintptr_t base_virt)
+{
+    // Level 1 (PD): each entry spans 2 MB.
+    const uintptr_t step = (uintptr_t)page_size * pte_per_page; // 2 MB
+    for (unsigned i = 0; i < pte_per_page; i++) {
+        pt_element<1> ppte = parent_pt[i];
+        if (ppte.empty()) { child_pt[i] = make_empty_pte<1>(); continue; }
+        if (ppte.large()) {
+            // Never share a 2 MB page: split it to 4 K in the PARENT in place,
+            // then fall through to the normal 4 K clone path, which makes the
+            // per-page decision (private -> COW, MAP_SHARED -> stays shared).
+            // A writable one shared as-is would let the child's writes reach
+            // the parent.  A read-only one would keep teardown from treating
+            // every 2 MB leaf in a child as one the child faulted in itself
+            // (see free_child_large_pages).
+            // Cost: one 4 K page table per split page.
+            split_large_page(hw_ptep<1>::force(&parent_pt[i]));
+            ppte = parent_pt[i]; // re-read: now a non-large intermediate pte
+        }
+        void *child_sub = memory::alloc_page();
+        memset(child_sub, 0, page_size);
+        auto parent_sub = phys_cast<pt_element<0>>(ppte.next_pt_addr());
+        clone_pt_level0(parent_sub, static_cast<pt_element<0>*>(child_sub),
+                        base_virt + (uintptr_t)i * step);
+        pt_element<1> cpte = ppte;
+        cpte.set_addr(virt_to_phys(child_sub), false);
+        child_pt[i] = cpte;
+    }
+}
+
+template<>
+void clone_pt_level<2>(pt_element<2> *parent_pt, pt_element<2> *child_pt,
+                       uintptr_t base_virt)
+{
+    // Level 2 (PDPT): each entry spans 1 GB.
+    const uintptr_t step = (uintptr_t)page_size * pte_per_page * pte_per_page; // 1 GB
+    for (unsigned i = 0; i < pte_per_page; i++) {
+        pt_element<2> ppte = parent_pt[i];
+        if (ppte.empty()) { child_pt[i] = make_empty_pte<2>(); continue; }
+        if (ppte.large()) { child_pt[i] = ppte; continue; }
+        void *child_sub = memory::alloc_page();
+        memset(child_sub, 0, page_size);
+        auto parent_sub = phys_cast<pt_element<1>>(ppte.next_pt_addr());
+        clone_pt_level<1>(parent_sub, static_cast<pt_element<1>*>(child_sub),
+                          base_virt + (uintptr_t)i * step);
+        pt_element<2> cpte = ppte;
+        cpte.set_addr(virt_to_phys(child_sub), false);
+        child_pt[i] = cpte;
+    }
+}
+
+// Visit the 4K leaf PTEs of [start, end) in a fork child's page table (not the
+// current thread's), skipping unmapped and large ranges.
+template<typename F>
+static void for_each_child_leaf(address_space *as, uintptr_t start,
+                                uintptr_t end, F f)
+{
+    auto pml4 = phys_cast<pt_element<3>>(as->top->next_pt_addr());
+    uintptr_t va = start;
+    while (va < end) {
+        void *v = reinterpret_cast<void*>(va);
+        pt_element<3> e3 = pml4[pt_index(v, 3)];
+        if (e3.empty() || e3.large()) {
+            va = align_down(va, uintptr_t(1) << 39) + (uintptr_t(1) << 39);
+            continue;
+        }
+        pt_element<2> e2 = phys_cast<pt_element<2>>(e3.next_pt_addr())[pt_index(v, 2)];
+        if (e2.empty() || e2.large()) {
+            va = align_down(va, uintptr_t(1) << 30) + (uintptr_t(1) << 30);
+            continue;
+        }
+        pt_element<1> e1 = phys_cast<pt_element<1>>(e2.next_pt_addr())[pt_index(v, 1)];
+        if (e1.empty() || e1.large()) {
+            va = align_down(va, huge_page_size) + huge_page_size;
+            continue;
+        }
+        auto pt = phys_cast<pt_element<0>>(e1.next_pt_addr());
+        f(va, hw_ptep<0>::force(&pt[pt_index(v, 0)]));
+        va += page_size;
+    }
+}
+
+// For each file vma of a fork child, hand the page-cache leaves of its range
+// (pte_pagecache) to @op (pagecache::inherit_mappings or release_mappings),
+// one call per vma.
+static void child_pagecache_mappings(address_space *as,
+        void (*op)(dev_t, ino_t, const off_t *, hw_ptep<0> *, unsigned))
+{
+    std::vector<off_t> offs;
+    std::vector<hw_ptep<0>> pteps;
+    for (auto &v : *as->vmas) {
+        auto *fv = dynamic_cast<file_vma *>(&v);
+        if (!fv) {
+            continue;
+        }
+        offs.clear();
+        pteps.clear();
+        for_each_child_leaf(as, v.start(), v.end(), [&] (uintptr_t va, hw_ptep<0> ptep) {
+            if (ptep.read().sw_bit(pte_pagecache)) {
+                offs.push_back(fv->offset() + (va - v.start()));
+                pteps.push_back(ptep);
+            }
+        });
+        if (!pteps.empty()) {
+            op(fv->file_dev_id(), fv->file_inode(), offs.data(), pteps.data(),
+               pteps.size());
+        }
+    }
+}
+
+address_space *clone_address_space(address_space *parent)
+{
+    // The parent's actual PML4 page (array of 512 level-3 entries).
+    phys parent_pml4_phys = parent->top ? parent->top->next_pt_addr()
+                                        : kernel_pt_root_phys();
+    auto parent_pml4 = phys_cast<pt_element<3>>(parent_pml4_phys);
+
+    // Allocate the child's PML4 page.
+    void *child_pml4_page = memory::alloc_page();
+    memset(child_pml4_page, 0, page_size);
+    auto child_pml4 = static_cast<pt_element<3>*>(child_pml4_page);
+
+    // Share every kernel PML4 slot (0 and 128..511) by copying the parent's
+    // entry verbatim (points at the same lower-level tables).  Clone only the
+    // application slots (1..127) so their PTEs can diverge under COW.
+    // The share/privatize range sets are global, and two
+    // address spaces (AS0 and a fork child forking again) can clone at once,
+    // each under its own vmas_mutex: one clone at a time uses them.
+    address_space *child = nullptr;
+    PREVENT_STACK_PAGE_FAULT
+    WITH_LOCK(clone_ranges_lock)
+    WITH_LOCK(parent->vmas_mutex->for_write()) {
+        // Build the "share, don't COW" ranges: stack VMAs (OSv runs kernel code
+        // on the app stack, so its pages must stay writable -- see the note on
+        // clone_pt_level0) and MAP_SHARED VMAs (sharing must be preserved).
+        std::vector<cow_range> share_ranges;
+        for (auto &v : *parent->vmas) {
+            if (v.size() == 0) continue;
+            if ((v.flags() & mmap_stack) || (v.flags() & mmap_shared)) {
+                share_ranges.push_back({v.start(), v.end()});
+            }
+        }
+        // Always share the forking thread's live stack: OSv runs kernel code
+        // (incl. the context switch, with irqs off) on it, so it must never be
+        // write-protected.  get_stack_info() gives the current thread's stack.
+        std::vector<cow_range> privatize_ranges;
+        {
+            // The FORKING thread's live stack is PRIVATIZED (not shared): the
+            // child gets private byte-copies at the same VA so it can resume on
+            // the parent's exact rsp/rbp with independent stack memory.  It
+            // must stay plain-writable (no COW) since OSv runs kernel code with
+            // irqs off on it -- a COW fault there is illegal.
+            // A fork child forking again runs on its parent's stack VA, not
+            // on its own thread stack.
+            auto si = sched::thread::current()->get_running_stack_info();
+            uintptr_t s = reinterpret_cast<uintptr_t>(si.begin);
+            privatize_ranges.push_back({s, s + si.size});
+        }
+        // Likewise every OTHER live thread's stack: those threads keep running
+        // in the PARENT address space and perform context switches (irqs off) on
+        // their own stacks, which OSv forbids faulting on.  COW-protecting them
+        // would fault the next switch.  The forked child is single-threaded and
+        // never touches sibling stacks, so sharing them is safe.
+        sched::with_all_threads([&share_ranges](sched::thread &t) {
+            auto si = t.get_stack_info();
+            if (si.begin) {
+                uintptr_t s = reinterpret_cast<uintptr_t>(si.begin);
+                share_ranges.push_back({s, s + si.size});
+            }
+        });
+        // Share the kernel modules' writable segments verbatim (never COW).
+        {
+            SCOPE_LOCK(fork_shared_module_lock);
+            for (auto &r : fork_shared_module_ranges) {
+                share_ranges.push_back(r);
+            }
+        }
+        cow_share_ranges = &share_ranges;
+        cow_privatize_ranges = &privatize_ranges;
+        cow_parent_vmas = parent->vmas;
+
+        for (unsigned slot = 0; slot < pte_per_page; slot++) {
+            if (slot >= pml4_app_first && slot <= pml4_app_last) {
+                pt_element<3> pslot = parent_pml4[slot];
+                if (pslot.empty() || pslot.large()) {
+                    // Empty, or (unexpected) large: share as-is / leave empty.
+                    child_pml4[slot] = pslot.empty() ? make_empty_pte<3>() : pslot;
+                    continue;
+                }
+                // Deep-copy this app subtree (level 2 downwards) into the
+                // child, marking private 4K leaves COW.
+                void *child_sub = memory::alloc_page();
+                memset(child_sub, 0, page_size);
+                auto parent_sub = phys_cast<pt_element<2>>(pslot.next_pt_addr());
+                clone_pt_level<2>(parent_sub, static_cast<pt_element<2>*>(child_sub),
+                                  (uintptr_t)slot << 39);
+                pt_element<3> cslot = pslot;
+                cslot.set_addr(virt_to_phys(child_sub), false);
+                child_pml4[slot] = cslot;
+            } else {
+                // Kernel slot: share verbatim.
+                child_pml4[slot] = parent_pml4[slot];
+            }
+        }
+        cow_share_ranges = nullptr;
+        cow_privatize_ranges = nullptr;
+        cow_parent_vmas = nullptr;
+
+        // Any write-protection we applied to the parent's page tables above
+        // must be made visible on all CPUs before the parent continues.
+        mmu::flush_tlb_all();
+
+        // Create the child AS with its private PML4 page and vma_list.
+        child = new address_space(virt_to_phys(child_pml4_page));
+
+        // Structurally clone the parent's VMAs into the child's vma_list so
+        // the fault path can resolve child faults (permissions, backing).  The
+        // physical pages are already wired via the cloned page tables above.
+        //
+        // Preserve each parent vma's DYNAMIC TYPE.  A file_vma (e.g. the ELF
+        // loader's file-backed .text, created via map_file) must clone as a
+        // file_vma bound to the SAME file + offset -- otherwise the child's
+        // demand faults dispatch to the base zero-fill path and it executes
+        // zeros over its own .text (the fork COW-clone wild-branch bug).  A
+        // file-backed vma is rebuilt via the file's own mmap() -- the SAME
+        // call map_file and file_vma::split use -- so the child gets the
+        // correct page_allocator (map_file_page_read for MAP_PRIVATE,
+        // map_file_page_mmap for a cached/shared mapping) and its demand
+        // faults read the file instead of zero-filling.  The new file_vma
+        // holds its OWN fileref; ~file_vma in destroy_address_space releases
+        // it.  file::mmap()/default_file_mmap()/map_file_mmap() are pure
+        // allocation (no locks, no I/O), so calling them here under
+        // vmas_mutex is safe -- the same as the anon_vma allocation this loop
+        // already does under the lock.
+        for (auto &v : *parent->vmas) {
+            // Skip the edge marker VMAs (size 0); the child's vma_list_type
+            // constructor already inserted its own edge markers.
+            if (v.size() == 0) {
+                continue;
+            }
+            vma *nv;
+            auto *fv = dynamic_cast<file_vma *>(&v);
+            if (fv) {
+                nv = fv->file()->mmap(addr_range(v.start(), v.end()),
+                                      v.flags(), v.perm(), fv->offset()).release();
+            } else {
+                nv = new anon_vma(addr_range(v.start(), v.end()), v.perm(), v.flags());
+            }
+            child->vmas->insert(*nv);
+        }
+    }
+    // The walk copied the parent's page-cache PTEs: register the child's
+    // copies with the page cache (the child has not started yet).
+    child_pagecache_mappings(child, pagecache::inherit_mappings);
+    return child;
 }
 #endif // CONF_fork
 
@@ -1086,6 +1500,17 @@ static inline vma_list_type::iterator
 find_intersecting_vma(uintptr_t addr) {
     return find_intersecting_vma_in(vma_list, addr);
 }
+
+#if CONF_fork
+// Whether the parent's vma at @va allows writes.  An address in a share range
+// with no vma (a thread stack the application supplied from memory it did not
+// mmap) is writable, as a stack must be.
+static bool parent_vma_writable(uintptr_t va)
+{
+    auto v = find_intersecting_vma_in(*cow_parent_vmas, va);
+    return v == cow_parent_vmas->end() || (v->perm() & perm_write);
+}
+#endif
 
 // Find the list of vmas which intersect a given address range. Because the
 // vmas are sorted in vma_list, the result is a consecutive slice of vma_list,

@@ -400,6 +400,12 @@ address_space *kernel_address_space();
 // Physical address of an address_space's page-table root (value for CR3).
 phys pt_root_phys(address_space *as);
 
+// Create a child address_space that COW-clones "parent" for fork().  Private
+// writable VMAs are write-protected in both parent and child and marked COW;
+// MAP_SHARED / shm VMAs are mapped to the same physical pages (truly shared).
+// The kernel half of the page table is shared with the parent.
+address_space *clone_address_space(address_space *parent);
+
 // Register a writable segment of a kernel module loaded into the application
 // VA slots (a filesystem driver from /usr/lib/fs, or a library it needs) so
 // it is SHARED verbatim, never copy-on-write, across every fork child address
