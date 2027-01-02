@@ -19,13 +19,10 @@
 #include <osv/app.hh>
 #include "../libc.hh"
 
-// Arch hook (arch/<arch>/fork.cc): create a child thread that resumes in
-// fork()'s CALLER (at caller_ret, with caller_sp and the registers in
-// resume_ctx) on a private copy of the parent's user stack, returning 0 in the
-// child.  Hands back the copied stack via out_stack_to_free so fork() can
-// release it when the child is reaped.
-extern sched::thread *fork_thread(void *caller_ret, void *caller_sp,
-                                  void *resume_ctx, void **out_stack_to_free);
+// Defined in arch/<arch>/fork.cc.  Create the thread of a fork child, which
+// resumes in fork()'s caller with the context @ctx.  Returns null if the caller
+// doesn't run on the stack of its thread.
+extern sched::thread *fork_thread(const osv::fork_resume_ctx &ctx);
 
 // atfork handler chains (defined in libc/pthread.cc): fork() runs the prepare
 // handlers in the parent before forking and the parent handlers in the parent
@@ -44,6 +41,7 @@ constexpr pid_t no_parent = 0;
 struct child_state {
     pid_t parent_pid;
     bool exited = false;
+    bool status_recorded = false;
     int status = 0;              // encoded: (exit_code & 0xff) << 8, or signal
     mmu::address_space *as;      // null after forget_address_space()
 };
@@ -69,7 +67,7 @@ void register_child(pid_t child_pid, pid_t parent_pid, mmu::address_space *as)
     g_children[child_pid] = st;
 }
 
-void child_exited(pid_t child_pid, int status)
+void child_exited(pid_t child_pid)
 {
     pid_t parent;
     {
@@ -78,11 +76,7 @@ void child_exited(pid_t child_pid, int status)
         if (it == g_children.end()) {
             return;
         }
-        if (it->second->exited) {
-            return;   // already recorded (e.g. exit() then thread cleanup); don't clobber/re-notify
-        }
         it->second->exited = true;
-        it->second->status = status;
         parent = it->second->parent_pid;
         if (parent == no_parent) {
             g_children.erase(it);
@@ -131,12 +125,17 @@ bool exit_current_child(int status)
     pid_t me = current_pid();
     {
         SCOPE_LOCK(g_lock);
-        if (g_children.find(me) == g_children.end()) {
+        auto it = g_children.find(me);
+        if (it == g_children.end()) {
             return false;   // top-level app: exit() shuts OSv down as usual
         }
+        // Encode like Linux wait status for a normal exit: WEXITSTATUS in bits
+        // 8-15.  The first one counts.
+        if (!it->second->status_recorded) {
+            it->second->status_recorded = true;
+            it->second->status = (status & 0xff) << 8;
+        }
     }
-    // Encode like Linux wait status for a normal exit: WEXITSTATUS in bits 8-15.
-    child_exited(me, (status & 0xff) << 8);
     return true;
 }
 
@@ -214,13 +213,9 @@ pid_t fork(void)
 
     pid_t parent = getpid();
 
-    void *caller_ret = reinterpret_cast<void*>(ctx.rip);
-    void *caller_sp  = reinterpret_cast<void*>(ctx.rsp);
-
-    void *stack_to_free = nullptr;
     // POSIX: run pthread_atfork prepare handlers in the parent before forking.
     __osv_run_atfork_prepare();
-    sched::thread *child = fork_thread(caller_ret, caller_sp, &ctx, &stack_to_free);
+    sched::thread *child = fork_thread(ctx);
     if (!child) {
         __osv_run_atfork_parent();  // undo prepare-side locking
         errno = ENOMEM;
@@ -228,26 +223,32 @@ pid_t fork(void)
     }
     pid_t cpid = child->id();
 
+    auto as = mmu::clone_address_space();
+    mmu::address_space_ids(as) = {cpid, parent};
+    child->set_address_space(as);
+    mmu::as_release(as);   // the thread has it now
+
     // Register the child BEFORE starting it so a fast child->exit cannot race
     // ahead of the parent's bookkeeping.
-    fork::register_child(cpid, parent, child->address_space());
+    fork::register_child(cpid, parent, as);
 
     // Single cleanup, run by the thread reaper once the (detached) child has
-    // fully terminated: free the copied user stack, record a default status if
-    // the child fell off the end without exit() (real codes are recorded by
-    // exit()/execve() via fork::child_exited() before this runs), and finally
-    // dispose the child thread object itself.  Disposing is essential: the
-    // child thread holds a shared_ptr to its application_runtime (set at thread
-    // construction), and only destroying the thread releases that reference.
-    // Without it the top-level application's runtime never drops to zero, its
-    // ~application_runtime never fires, application::join() blocks forever on
-    // _terminated, and OSv hangs at shutdown instead of powering off.
-    child->set_cleanup([cpid, stack_to_free, child] {
-        fork::child_exited(cpid, 0);
-        if (stack_to_free) {
-            free(stack_to_free);
-        }
+    // fully terminated: dispose the child thread object, free its address
+    // space, and only then report its exit, so that the parent's wait returns
+    // once the child's memory is free and its changes to MAP_SHARED files are
+    // written.  Disposing is essential: the child thread holds a shared_ptr to
+    // its application_runtime (set at thread construction), and only destroying
+    // the thread releases that reference.  Without it the top-level
+    // application's runtime never drops to zero, its ~application_runtime never
+    // fires, application::join() blocks forever on _terminated, and OSv hangs at
+    // shutdown instead of powering off.
+    child->set_cleanup([cpid, child] {
+        pid_t pid = cpid;   // dispose() destroys this closure
+        fork::forget_address_space(pid);
         sched::thread::dispose(child);
+        // The reaper is a user of the child's address space now.
+        sched::thread::current()->set_address_space(mmu::kernel_address_space());
+        fork::child_exited(pid);
     });
 
     child->start();
@@ -257,17 +258,16 @@ pid_t fork(void)
     __osv_run_atfork_parent();
 
     // Parent path: return the child's pid.  (The child resumes in fork()'s
-    // caller with return value 0, on its private stack.)
+    // caller with return value 0.)
     return cpid;
 }
 
 extern "C"
 pid_t vfork(void)
 {
-    // On OSv the child already shares the parent's address space (the classic
-    // vfork contract of "child borrows the parent's memory until exec/_exit")
-    // is actually served more faithfully than fork's copy semantics.  Map to
-    // fork(); the shared-memory behavior matches vfork's documented contract.
+    // Map to fork(). A correct vfork() caller only calls execve() or _exit()
+    // in the child, so it cannot tell a copy-on-write child from one that
+    // borrows the parent's memory.
     // fork() is ::fork() here (an unqualified `fork` would resolve to the
     // osv::fork namespace brought in by `using namespace osv`).
     return ::fork();

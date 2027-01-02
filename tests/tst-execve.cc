@@ -13,6 +13,8 @@
  * Requires CONF_fork (execve is a stub otherwise).
  */
 #include <unistd.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <sys/wait.h>
 #include <cstdio>
 #include <cerrno>
@@ -23,6 +25,31 @@ static int failures = 0;
     if (!(cond)) { printf("FAIL: %s\n", msg); failures++; } \
     else { printf("PASS: %s\n", msg); } \
 } while (0)
+
+// Not inlined, because a child has its own errno on OSv, at another address than
+// the one that the compiler can have kept from before the fork().
+__attribute__((noinline)) static bool gets_errors()
+{
+    int fd = open("/tmp/tst-execve", O_CREAT | O_TRUNC | O_WRONLY, 0755);
+    if (write(fd, "#!/bin/sh\n", 10) != 10 || close(fd)) {
+        return false;
+    }
+    char *const text[] = { (char*)"/tmp/tst-execve", nullptr };
+    char *const none[] = { (char*)"/tests/does-not-exist.so", nullptr };
+    if (execve(text[0], text, nullptr) != -1 || errno != ENOEXEC ||
+        execve(none[0], none, nullptr) != -1 || errno != ENOENT) {
+        return false;
+    }
+    // On OSv only the first thread of a child can do it.
+    pthread_t t;
+    void *ret = nullptr;
+    pthread_create(&t, nullptr, [] (void *) -> void * {
+        char *const argv[] = { (char*)"/tests/payload-exit7.so", nullptr };
+        return execve(argv[0], argv, nullptr) == -1 && errno == EAGAIN ? &failures : nullptr;
+    }, nullptr);
+    pthread_join(t, &ret);
+    return ret != nullptr;
+}
 
 int main()
 {
@@ -58,6 +85,16 @@ int main()
     CHECK(w == pid, "waitpid() reaps the exec'd child");
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 7,
           "execve launched the payload and its exit code (7) was reaped");
+
+    // A child that can't run a file gets an error, and goes on.
+    pid = fork();
+    if (pid == 0) {
+        _exit(gets_errors() ? 0 : 1);
+    }
+    w = waitpid(pid, &status, 0);
+    CHECK(w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "execve in a child of a file that is no program returns ENOEXEC");
+    unlink("/tmp/tst-execve");
 
     // execve() of a missing path must fail cleanly with ENOENT (not crash).
     char *const bad[] = { (char*)"/tests/does-not-exist.so", nullptr };
