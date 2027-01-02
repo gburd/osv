@@ -217,6 +217,50 @@ std::atomic<u64> *as_cpu_mask(address_space *as)
     return as->cpu_mask;
 }
 
+// How many address spaces map a page frame of private memory, by page frame
+// number, or 0 if no clone has shared it yet.  Whoever drops the last mapping
+// owns the frame, and can write it in place or free it.  Frames of the page
+// cache (pte_pagecache) and of shared memory (pte_shared) are not counted.
+// There is no table until the first clone_address_space().
+static std::atomic<std::atomic<uint32_t> *> cow_mappers{nullptr};
+static size_t cow_mappers_size;
+static uintptr_t phys_mem_end;
+
+static std::atomic<uint32_t> *cow_count(phys pa)
+{
+    auto t = cow_mappers.load(std::memory_order_acquire);
+    size_t pfn = pa >> page_size_shift;
+    return t && pfn < cow_mappers_size ? &t[pfn] : nullptr;
+}
+
+// True if only the current address space maps the frame of the copy-on-write
+// page @pte.  That can't change while the caller holds the vma lock for write.
+static bool cow_sole_owner(pt_element<0> pte)
+{
+    auto n = cow_count(pte.addr())->load(std::memory_order_acquire);
+    assert(n);
+    return n == 1;
+}
+
+// Drop the mapping @pte of a frame.  Returns true if another address space
+// still maps it, and false if it is now the caller's.
+static bool cow_put(pt_element<0> pte)
+{
+    auto c = cow_count(pte.addr());
+    if (!c || !c->load(std::memory_order_acquire)) {
+        assert(!pte_is_cow(pte));
+        return false;
+    }
+    auto n = c->fetch_sub(1, std::memory_order_acq_rel);
+    assert(n);
+    return n > 1;
+}
+
+static bool pte_is_private(pt_element<0> pte)
+{
+    return !pte.sw_bit(pte_pagecache) && !pte.sw_bit(pte_shared);
+}
+
 // The mappings of the current thread's address space.
 static inline vma_list_type &cur_vma_list()
 {
@@ -820,12 +864,13 @@ public:
     unpopulate(page_allocator* pops) : _pops(pops) {}
     template<int N>
     bool page(hw_ptep<N> ptep, uintptr_t offset) {
-        void* addr = phys_to_virt(ptep.read().addr());
+        auto pte = ptep.read();
+        void* addr = phys_to_virt(pte.addr());
         size_t size = pt_level_traits<N>::size::value;
         // Note: we free the page even if it is already marked "not present".
         // evacuate() makes sure we are only called for allocated pages, and
         // not-present may only mean mprotect(PROT_NONE).
-        if (_pops->unmap(addr, offset, ptep)) {
+        if (_pops->unmap(addr, offset, ptep) && !still_mapped(pte)) {
             do_flush = !_tlb_gather.push(addr, size);
         } else {
             do_flush = true;
@@ -833,6 +878,15 @@ public:
         this->account(size);
         return true;
     }
+    static bool still_mapped(pt_element<1> pte) { return false; }
+#if CONF_fork
+    // Drop our mapping.  Is the frame mapped in another address space?
+    static bool still_mapped(pt_element<0> pte) {
+        return pte_is_private(pte) && cow_put(pte);
+    }
+#else
+    static bool still_mapped(pt_element<0> pte) { return false; }
+#endif
     void intermediate_page_post(hw_ptep<1> ptep, uintptr_t offset) {
         osv::rcu_defer([](void *page) { memory::free_page(page); }, phys_to_virt(ptep.read().addr()));
         ptep.write(make_empty_pte<1>());
@@ -1813,6 +1867,89 @@ static void vm_sigbus(uintptr_t addr, exception_frame* ef)
     osv::handle_mmap_fault(addr, SIGBUS, BUS_ADRERR, ef);
 }
 
+#if CONF_fork
+// Copy-on-write faults.
+//
+// After a fork, parent and child map the same private page read-only, with
+// pte_cow set.  The first write by either of them gives it a page of its own.
+
+// The last-level page table for @addr in the current address space, and the
+// index in it, or nullptr if there is none or @addr is in a 2 MiB page.  The
+// caller holds the vma lock, which keeps the page tables in place.
+static pt_element<0> *walk_to_leaf(uintptr_t addr, unsigned &i0_out)
+{
+    pt_element<4> *top = current_pt_root();
+    if (top->empty()) return nullptr;
+    auto pml4 = phys_cast<pt_element<3>>(top->next_pt_addr());
+    unsigned i3 = pt_index(reinterpret_cast<void*>(addr), 3);
+    pt_element<3> e3 = pml4[i3];
+    if (e3.empty() || e3.large()) return nullptr;
+    auto pdpt = phys_cast<pt_element<2>>(e3.next_pt_addr());
+    unsigned i2 = pt_index(reinterpret_cast<void*>(addr), 2);
+    pt_element<2> e2 = pdpt[i2];
+    if (e2.empty() || e2.large()) return nullptr;
+    auto pd = phys_cast<pt_element<1>>(e2.next_pt_addr());
+    unsigned i1 = pt_index(reinterpret_cast<void*>(addr), 1);
+    pt_element<1> e1 = pd[i1];
+    if (e1.empty() || e1.large()) return nullptr;
+    auto pt = phys_cast<pt_element<0>>(e1.next_pt_addr());
+    i0_out = pt_index(reinterpret_cast<void*>(addr), 0);
+    return pt;
+}
+
+// Is this fault a write to a copy-on-write page, which the mapping allows?
+// @v is the mapping of @addr.  A page outside every mapping, which only kernel
+// code writes, is copied too.  A page of the page cache is not for us: the
+// cache has to take the PTE off its record first, in pagecache::get().
+static bool is_cow_write_fault(vma_list_type::iterator v, uintptr_t addr, exception_frame *ef)
+{
+    if (!is_page_fault_write(ef->get_error()) ||
+            (v != cur_vma_list().end() && access_fault(*v, ef->get_error()))) {
+        return false;
+    }
+    unsigned i;
+    auto pt = walk_to_leaf(addr, i);
+    return pt && !pt[i].empty() && pte_is_cow(pt[i]) && !pt[i].sw_bit(pte_pagecache);
+}
+
+// Make the copy-on-write page at @addr writable.  If another address space maps
+// its frame, or the frame is a shared object's, copy it.  The caller holds the
+// vma lock for write.
+static void copy_cow_page(uintptr_t addr)
+{
+    unsigned i;
+    auto pt = walk_to_leaf(addr, i);
+    pt_element<0> old = pt[i];
+    pt_element<0> pte = pte_mark_cow(old, false);
+    bool counted = !old.sw_bit(pte_shared);
+    bool copy = !counted || !cow_sole_owner(old);
+    if (copy) {
+        void *page = memory::alloc_page();
+        memcpy(page, phys_to_virt(old.addr()), page_size);
+        pte.set_sw_bit(pte_shared, false);
+        pte.set_addr(virt_to_phys(page), false);
+    }
+    pte.set_writable(true);
+    pt[i] = pte;
+    flush_tlb_as(current_address_space(), addr, page_size);
+    // The others can have dropped the frame meanwhile.
+    if (copy && counted && !cow_put(old)) {
+        memory::free_page(phys_to_virt(old.addr()));
+    }
+}
+
+static void handle_cow_write_fault(uintptr_t addr, exception_frame *ef)
+{
+    PREVENT_STACK_PAGE_FAULT
+    WITH_LOCK(cur_vma_list_mutex().for_write()) {
+        // If another thread was faster, the write doesn't fault again.
+        if (is_cow_write_fault(find_intersecting_vma(addr), addr, ef)) {
+            copy_cow_page(addr);
+        }
+    }
+}
+#endif
+
 void vm_fault(uintptr_t addr, exception_frame* ef)
 {
     trace_mmu_vm_fault(addr, ef->get_error());
@@ -1836,6 +1973,18 @@ void vm_fault(uintptr_t addr, exception_frame* ef)
     addr = align_down(addr, mmu::page_size);
     WITH_LOCK(cur_vma_list_mutex().for_read()) {
         auto vma = find_intersecting_vma(addr);
+#if CONF_fork
+        // This has to be checked under the same lock as the call of
+        // vma->fault() below.  For a private file mapping, that would replace
+        // what the process wrote to a copy-on-write page by the file's bytes.
+        if (is_cow_write_fault(vma, addr, ef)) {
+            DROP_LOCK(cur_vma_list_mutex().for_read()) {
+                handle_cow_write_fault(addr, ef);
+            }
+            trace_mmu_vm_fault_ret(addr, ef->get_error());
+            return;
+        }
+#endif
         // find_intersecting_vma() can also return one of the empty markers
         // at the edges of the address space - the one at 0 for any address
         // in the first page - which maps nothing.
@@ -2574,6 +2723,9 @@ void free_initial_memory_range(uintptr_t addr, size_t size)
         ++addr;
         --size;
     }
+#if CONF_fork
+    phys_mem_end = std::max(phys_mem_end, addr + size);
+#endif
     memory::free_initial_memory_range(phys_cast<void>(addr), size);
 }
 
