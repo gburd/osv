@@ -54,6 +54,10 @@ mmu::address_space *hold_address_space(pid_t child_pid);
 // exit path.
 void child_exited(pid_t child_pid, int status);
 
+// Signals can't reach fork child @pid any more, because it ends or runs a
+// program.
+void forget_address_space(pid_t pid);
+
 // waitpid(2)/wait4(2) backend: block (unless WNOHANG) for a child of the
 // current thread to exit, reap it, and return its pid.  Returns -1/ECHILD if
 // the caller has no matching children.

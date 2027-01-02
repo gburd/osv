@@ -26,6 +26,12 @@ int execve(const char *path, char *const argv[], char *const envp[])
 #include <osv/stubbing.hh>
 #include "../libc.hh"
 #include <osv/fork.hh>
+#include <osv/align.hh>
+#include <osv/debug.hh>
+#include <osv/elf.hh>
+#include <osv/mmu.hh>
+#include <osv/sched.hh>
+#include <fs/fs.hh>
 
 // execve() on OSv.
 //
@@ -38,12 +44,82 @@ int execve(const char *path, char *const argv[], char *const envp[])
 //
 // This makes the common fork()+execve() idiom work: the fork child calls
 // execve(), which starts the new program and the child thread becomes that
-// program's driver.  The parent is unaffected (it is a different thread in the
-// same address space) and can waitpid() on the child.
+// program's driver.  The parent is unaffected (it is a different thread) and
+// can waitpid() on the child.
 //
 // Limitations (documented in documentation/fork.md): the old program's global
 // state is not torn down the way a real address-space replacement would; the
 // new program runs in its own ELF namespace but shares the kernel heap.
+
+// A program runs in address space 0, like any other that OSv starts.
+struct program_args {
+    std::string path;
+    std::vector<std::string> args;
+    std::unordered_map<std::string, std::string> env;
+    bool have_env;
+};
+
+static void run_and_exit(program_args *a)
+{
+    osv::shared_app_t app;
+    try {
+        app = osv::application::run(a->path, a->args, true, a->have_env ? &a->env : nullptr);
+    } catch (const osv::launch_error &e) {
+        // For example, a library that the program needs is missing.
+        debugf("execve: %s\n", e.what());
+    }
+    delete a;
+    if (!app) {
+        _exit(127);
+    }
+    int rc = app->join();
+    app.reset();   // see execve()
+    _exit(rc);
+}
+
+// The first thing that runs on the thread's own stack.
+static void leave_address_space(program_args *a)
+{
+    auto t = sched::thread::current();
+    t->set_running_stack_info({});
+    // If this was the last thread there, this frees the stack we come from.
+    t->set_address_space(mmu::kernel_address_space());
+    run_and_exit(a);
+}
+
+// Run a program in place of a fork child.  The child's first thread runs on a
+// stack that only the child's address space has, so it has to change to the
+// stack that it was made with, which is in the kernel's heap.  There is no way
+// back to the caller after that, so first check whatever can be checked.
+// Returns an errno.
+static int exec_in_child(std::unique_ptr<program_args> a)
+{
+    auto t = sched::thread::current();
+    auto stack = t->get_stack_info();
+    if (stack.begin == t->get_running_stack_info().begin) {
+        // Another thread of the child, which has no such stack.
+        return EAGAIN;
+    }
+    {
+        auto f = fileref_from_fname(a->path);
+        if (!f) {
+            return errno;
+        }
+        try {
+            elf::file(*elf::get_program(), f, a->path);
+        } catch (const osv::invalid_elf_error &e) {
+            return ENOEXEC;
+        }
+    }
+    osv::fork::forget_address_space(getpid());
+    auto sp = align_down(static_cast<char*>(stack.begin) + stack.size, 16);
+    asm volatile("mov %0, %%rsp \n\t"
+                 "xor %%ebp, %%ebp \n\t"
+                 "call *%1 \n\t"
+                 : : "r"(sp), "r"(leave_address_space), "D"(a.release())
+                 : "memory");
+    __builtin_unreachable();
+}
 
 extern "C"
 int execve(const char *path, char *const argv[], char *const envp[])
@@ -70,6 +146,11 @@ int execve(const char *path, char *const argv[], char *const envp[])
                 env[kv.substr(0, eq)] = kv.substr(eq + 1);
             }
         }
+    }
+
+    if (mmu::current_address_space() != mmu::kernel_address_space()) {
+        return libc_error(exec_in_child(std::unique_ptr<program_args>(
+                new program_args{path, std::move(args), std::move(env), envp != nullptr})));
     }
 
     osv::shared_app_t child;

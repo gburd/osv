@@ -45,7 +45,7 @@ struct child_state {
     pid_t parent_pid;
     bool exited = false;
     int status = 0;              // encoded: (exit_code & 0xff) << 8, or signal
-    mmu::address_space *as;      // valid until the child has exited
+    mmu::address_space *as;      // null after forget_address_space()
 };
 
 mutex g_lock;
@@ -110,11 +110,20 @@ mmu::address_space *hold_address_space(pid_t child_pid)
 {
     SCOPE_LOCK(g_lock);
     auto it = g_children.find(child_pid);
-    if (it == g_children.end() || it->second->exited) {
+    if (it == g_children.end() || it->second->exited || !it->second->as) {
         return nullptr;
     }
     mmu::as_hold(it->second->as);
     return it->second->as;
+}
+
+void forget_address_space(pid_t pid)
+{
+    SCOPE_LOCK(g_lock);
+    auto it = g_children.find(pid);
+    if (it != g_children.end()) {
+        it->second->as = nullptr;
+    }
 }
 
 bool exit_current_child(int status)
