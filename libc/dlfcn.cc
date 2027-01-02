@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <__dlfcn.h>
 #include <osv/elf.hh>
+#include <osv/mmu.hh>
 #include <link.h>
 #include <osv/debug.hh>
 #include <osv/stubbing.hh>
@@ -35,6 +36,15 @@ static void dlerror_fmt(const char *fmt, ...)
     dlerror_set(dlerror_msg);
 }
 
+static bool in_fork_child()
+{
+#if CONF_fork
+    return mmu::current_address_space() != mmu::kernel_address_space();
+#else
+    return false;
+#endif
+}
+
 void* dlopen(const char* filename, int flags)
 {
     if (!filename || !strcmp(filename, "")) {
@@ -49,15 +59,31 @@ void* dlopen(const char* filename, int flags)
             elf::get_program()->get_library(filename, {}, false, true);
     // FIXME: handle flags etc.
     if (!obj) {
-        dlerror_fmt("dlopen: failed to open %s", filename);
+        dlerror_fmt("dlopen: failed to open %s%s", filename,
+                in_fork_child() ? ": a fork child cannot load a library" : "");
         return nullptr;
     }
-    return new std::shared_ptr<elf::object> (std::move(obj));
+    auto handle = new std::shared_ptr<elf::object> (std::move(obj));
+#if CONF_fork
+    if (in_fork_child()) {
+        // The handle has to go when the process does.
+        mmu::as_keep(std::shared_ptr<std::shared_ptr<elf::object>>(handle));
+    }
+#endif
+    return handle;
 }
 
 int dlclose(void* handle)
 {
     auto program = elf::get_program();
+#if CONF_fork
+    if (in_fork_child()) {
+        // This does nothing if the handle is one that the child inherited,
+        // which its parent still has.
+        mmu::as_drop(handle);
+        return 0;
+    }
+#endif
     if (program != handle) {
         delete ((std::shared_ptr<elf::object>*) handle);
     }

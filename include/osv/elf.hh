@@ -716,6 +716,7 @@ private:
     void add_debugger_obj(object* obj);
     void del_debugger_obj(object* obj);
     void* do_lookup_function(const char* symbol);
+    void drop_object(object *obj);
     void remove_object(object *obj);
     ulong register_dtv(object* obj);
     void free_dtv(object* obj);
@@ -723,6 +724,7 @@ private:
             std::vector<std::string> extra_path,
             std::vector<std::shared_ptr<object>> &loaded_objects,
             bool dlopen = false, bool kernel_module = false);
+    std::shared_ptr<object> loaded_object(const std::string &name);
     void initialize_libvdso();
 private:
     mutex _mutex;

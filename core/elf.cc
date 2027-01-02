@@ -1590,6 +1590,19 @@ static std::string canonicalize(std::string p)
     }
 }
 
+// The object that was loaded as @name, or null.
+std::shared_ptr<object> program::loaded_object(const std::string &name)
+{
+    auto it = _files.find(name);
+    auto obj = it == _files.end() ? nullptr : it->second.lock();
+#if CONF_fork
+    if (obj && !obj->visible_here()) {
+        return nullptr;
+    }
+#endif
+    return obj;
+}
+
 // This is the part of program::get_library() which loads an object and all
 // its dependencies, but doesn't yet run the objects' init functions. We can
 // only do this after loading all the dependent objects, as we need to run the
@@ -1603,11 +1616,8 @@ program::load_object(std::string name, std::vector<std::string> extra_path,
         bool kernel_module)
 {
     fileref f;
-    if (_files.count(name)) {
-        auto obj = _files[name].lock();
-        if (obj) {
-            return obj;
-        }
+    if (auto obj = loaded_object(name)) {
+        return obj;
     }
     if (name.find('/') == name.npos) {
         std::vector<std::string> search_path;
@@ -1629,16 +1639,20 @@ program::load_object(std::string name, std::vector<std::string> extra_path,
         f = fileref_from_fname(name);
     }
 
-    if (_files.count(name)) {
-        auto obj = _files[name].lock();
-        if (obj) {
-            return obj;
-        }
+    if (auto obj = loaded_object(name)) {
+        return obj;
     }
+#if CONF_fork
+    // A fork child can't load objects.  All processes share the list of them,
+    // and would find one there that only the child maps.
+    if (mmu::current_address_space() != mmu::kernel_address_space()) {
+        return nullptr;
+    }
+#endif
     if (f) {
         trace_elf_load(name.c_str());
         auto ef = std::shared_ptr<object>(new file(*this, f, name),
-                [=](object *obj) { remove_object(obj); });
+                [=](object *obj) { drop_object(obj); });
         ef->reserve_address_range(_load_hint);
         ef->set_visibility(ThreadOnly);
         ef->set_dlopen_ed(dlopen);
@@ -1748,6 +1762,24 @@ void program::discard_delayed_init()
     while (!_loaded_objects_stack.empty()) {
         _loaded_objects_stack.pop();
     }
+}
+
+// Nothing refers to the object any more.
+void program::drop_object(object *obj)
+{
+#if CONF_fork
+    // The last reference can be that of a fork child.  Only address space 0 can
+    // run the object's destructors and unmap it.  Don't wait for that here:
+    // the caller can hold _mutex.
+    if (mmu::current_address_space() != mmu::kernel_address_space()) {
+        auto t = sched::thread::make([=] { remove_object(obj); },
+                sched::thread::attr().detached().name("dlclose"), false, true);
+        t->set_address_space(mmu::kernel_address_space());
+        t->start();
+        return;
+    }
+#endif
+    remove_object(obj);
 }
 
 void program::remove_object(object *ef)

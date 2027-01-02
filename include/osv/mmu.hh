@@ -446,6 +446,11 @@ process_ids &address_space_ids(address_space *as);
 // cloned from address space 0, which itself has the largest number there is.
 u64 visible_elf_loads();
 
+// Keep a reference for as long as the current address space exists, or until
+// as_drop(), with the pointer.
+void as_keep(std::shared_ptr<void> p);
+void as_drop(void *p);
+
 // Load the page tables of @as on this CPU.  Preemption must be off.
 void load_address_space(address_space *as);
 

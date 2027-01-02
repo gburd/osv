@@ -160,6 +160,8 @@ struct address_space {
     // See as_hold().
     std::atomic<unsigned> users{1};
     process_ids ids{OSV_PID, OSV_PID};
+    mutex kept_lock;
+    std::unordered_map<void *, std::shared_ptr<void>> kept;
     // See elf::object::visible_here().
     u64 elf_loads = std::numeric_limits<u64>::max();
     // The CPUs that may hold TLB entries of this address space.
@@ -228,6 +230,25 @@ pt_element<4> *current_pt_root()
 process_ids &address_space_ids(address_space *as)
 {
     return as->ids;
+}
+
+void as_keep(std::shared_ptr<void> p)
+{
+    auto as = current_address_space();
+    SCOPE_LOCK(as->kept_lock);
+    as->kept.emplace(p.get(), p);
+}
+
+void as_drop(void *p)
+{
+    auto as = current_address_space();
+    std::shared_ptr<void> dropped;
+    SCOPE_LOCK(as->kept_lock);
+    auto it = as->kept.find(p);
+    if (it != as->kept.end()) {
+        dropped = std::move(it->second);
+        as->kept.erase(it);
+    }
 }
 
 u64 visible_elf_loads()
