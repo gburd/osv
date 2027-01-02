@@ -7,6 +7,8 @@
 
 #include <osv/mmu.hh>
 #include <osv/mempool.hh>
+#include <osv/elf.hh>
+#include <limits>
 #include <osv/sched.hh>
 #include "processor.hh"
 #include <osv/debug.hh>
@@ -156,6 +158,8 @@ struct address_space {
     pt_element<4> *top;
     // See as_hold().
     std::atomic<unsigned> users{1};
+    // See elf::object::visible_here().
+    u64 elf_loads = std::numeric_limits<u64>::max();
     // The CPUs that may hold TLB entries of this address space.
     std::atomic<u64> cpu_mask[sched::max_cpus / 64] = {};
 
@@ -217,6 +221,11 @@ pt_element<4> *current_pt_root()
     // Address space 0's constructor may not have run yet.
     auto as = current_address_space();
     return as == &kernel_as ? kernel_pml4() : as->top;
+}
+
+u64 visible_elf_loads()
+{
+    return current_address_space()->elf_loads;
 }
 
 std::atomic<u64> *as_cpu_mask(address_space *as)
@@ -1891,6 +1900,8 @@ address_space *clone_address_space()
     std::copy(from, from + pml4_app_first, to);
     std::copy(from + pml4_app_last + 1, from + pte_per_page, to + pml4_app_last + 1);
     auto child = new address_space(virt_to_phys(table));
+    // Before the page tables are copied: these objects are complete.
+    child->elf_loads = std::min(parent->elf_loads, elf::completed_loads());
 
     PREVENT_STACK_PAGE_FAULT
     WITH_LOCK(parent->vmas_mutex->for_write()) {

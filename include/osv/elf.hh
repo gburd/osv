@@ -16,6 +16,8 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <osv/types.h>
+#include <osv/kernel_config_fork.h>
+#include <osv/mmu.hh>
 #include <osv/sched.hh>
 #include <osv/kernel_config_lazy_stack.h>
 #include <osv/kernel_config_lazy_stack_invariant.h>
@@ -539,6 +541,19 @@ public:
     void set_dlopen_ed(bool dlopen_ed) { _dlopen_ed = dlopen_ed; }
     void set_kernel_module(bool kernel_module) { _kernel_module = kernel_module; }
     bool kernel_module() const { return _kernel_module; }
+#if CONF_fork
+    // Is this object in the current address space?  Loads are numbered as they
+    // complete, and a clone has the objects whose load was complete when it was
+    // made.  Its addresses can't tell, since the clone can have mapped other
+    // memory there.  Takes no lock.
+    bool visible_here() const {
+        return _load_number.load(std::memory_order_acquire) <= mmu::visible_elf_loads();
+    }
+    void load_completed();
+protected:
+    // The largest number until then.
+    std::atomic<u64> _load_number{~u64(0)};
+#endif
 };
 
 class file : public object {
@@ -743,6 +758,11 @@ private:
     // by init_library() at arbitrary time later - the delayed initialization scenario
     std::stack<std::vector<std::shared_ptr<object>>> _loaded_objects_stack;
 };
+
+#if CONF_fork
+// How many objects have been loaded.
+u64 completed_loads();
+#endif
 
 extern void *missing_symbols_page_addr;
 void setup_missing_symbols_detector();

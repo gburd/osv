@@ -146,6 +146,25 @@ ulong object::module_index() const
     return _module_index;
 }
 
+#if CONF_fork
+static std::atomic<u64> loads{0};
+
+u64 completed_loads()
+{
+    return loads.load(std::memory_order_acquire);
+}
+
+// The caller holds the program's _mutex, but each ELF namespace has its own.
+void object::load_completed()
+{
+    static mutex lock;
+    SCOPE_LOCK(lock);
+    auto n = loads.load(std::memory_order_relaxed) + 1;
+    _load_number.store(n, std::memory_order_release);
+    loads.store(n, std::memory_order_release);
+}
+#endif
+
 bool object::visible(void) const
 {
     auto level = _visibility_level.load(std::memory_order_acquire);
@@ -270,6 +289,9 @@ file::~file()
 memory_image::memory_image(program& prog, void* base)
     : object(prog, "")
 {
+#if CONF_fork
+    _load_number = 0;   // part of the kernel
+#endif
     _ehdr = *static_cast<Elf64_Ehdr*>(base);
     auto p = static_cast<Elf64_Phdr*>(base + _ehdr.e_phoff);
     assert(_ehdr.e_phentsize == sizeof(*p));
@@ -1683,6 +1705,12 @@ program::get_library(std::string name, std::vector<std::string> extra_path, bool
         ret->init_static_tls();
     }
 
+#if CONF_fork
+    for (auto ef : loaded_objects) {
+        ef->load_completed();
+    }
+#endif
+
     if (!delay_init) {
         init_library();
     }
@@ -1874,6 +1902,11 @@ object *program::object_containing_addr(const void *addr)
     WITH_LOCK(osv::rcu_read_lock) {
          const auto &modules = _modules_rcu.read()->objects;
          for (object *module : modules) {
+#if CONF_fork
+             if (!module->visible_here()) {
+                 continue;
+             }
+#endif
              if (module->contains_addr(addr)) {
                  ret = module;
                  break;
@@ -2045,7 +2078,15 @@ program::modules_list program::modules_get() const
             modules = _modules_rcu.read();
             needed = modules->objects.size();
         }
+#if CONF_fork
+        for (auto module : modules->objects) {
+            if (module->visible_here()) {
+                ret.objects.push_back(module);
+            }
+        }
+#else
         ret.objects.assign(modules->objects.begin(), modules->objects.end());
+#endif
         ret.adds = modules->adds;
         ret.subs = modules->subs;
     }
