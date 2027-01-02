@@ -148,6 +148,7 @@ public:
     u64 file_inode() const { return _file_inode; }
     dev_t file_dev_id() const { return _file_dev_id; }
 private:
+    friend class shared_anon_file;
     f_offset offset(uintptr_t addr);
     fileref _file;
     f_offset _offset;
@@ -186,6 +187,36 @@ private:
     unsigned _real_perm;
     unsigned _real_flags;
     uintptr_t _real_size;
+};
+#endif
+
+#if CONF_fork
+// The memory of one mmap(MAP_SHARED | MAP_ANONYMOUS).  The mappings of it hold
+// the only references, so it goes with the last of them, in whatever address
+// space that is.  A mapping knows its offset in the object, which makes
+// munmap() of a part, mprotect(), and mremap() work as for a file.
+//
+// Pages are allocated when they are first touched.  They are found by offset,
+// in trees of 512-way nodes: _roots[0] has the first 512 pages, _roots[1] the
+// others of the first 512 * 512, and so on.  Lookups and inserts take no lock,
+// since pages and nodes only go away with the object.  A fault maps all 512
+// pages of a 2 MiB range, as for private memory.
+class shared_anon_file final : public special_file {
+public:
+    shared_anon_file();
+    virtual int stat(struct stat* buf) override;
+    virtual int close() override;
+    virtual std::unique_ptr<file_vma> mmap(addr_range range, unsigned flags, unsigned perm, off_t offset) override;
+    virtual bool map_page(uintptr_t offset, hw_ptep<0> ptep, pt_element<0> pte, bool write, bool shared) override;
+    virtual bool map_page(uintptr_t offset, hw_ptep<1> ptep, pt_element<1> pte, bool write, bool shared) override { return false; }
+    virtual bool put_page(void *addr, uintptr_t offset, hw_ptep<0> ptep) override;
+private:
+    static constexpr unsigned levels = 4;   // 2^36 pages
+    using slot = std::atomic<void*>;
+    void *page(uintptr_t offset);
+    static void *get_or_allocate(slot& s);
+    static void free_tree(void *node, unsigned level);
+    slot _roots[levels] = {};
 };
 #endif
 

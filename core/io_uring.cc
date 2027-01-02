@@ -2273,6 +2273,7 @@ bool io_uring_file::map_page(uintptr_t offset, mmu::hw_ptep<0> ptep,
     if (!_ctx) return false;
     void *base = region_base(_ctx, (off_t)offset);
     if (!base) return false;
+    pte.set_sw_bit(mmu::pte_shared, true);
     return mmu::write_pte(base, ptep, pte);
 }
 
@@ -2282,6 +2283,7 @@ bool io_uring_file::map_page(uintptr_t offset, mmu::hw_ptep<1> ptep,
     if (!_ctx) return false;
     void *base = region_base(_ctx, (off_t)offset);
     if (!base) return false;
+    pte.set_sw_bit(mmu::pte_shared, true);
     return mmu::write_pte(base, ptep, pte);
 }
 

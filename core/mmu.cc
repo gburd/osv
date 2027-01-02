@@ -728,6 +728,9 @@ public:
         try {
             if (_page_provider->map(offset, ptep, pte, _write)) {
                 this->account(pt_level_traits<N>::size::value);
+            } else if (pt_level_traits<N>::large_capable::value && ptep.read().empty()) {
+                // The provider has small pages only.
+                return false;
             }
         } catch(std::exception&) {
             return false;
@@ -1480,7 +1483,16 @@ void* map_anon(const void* addr, size_t size, unsigned flags, unsigned perm)
     bool search = !(flags & mmap_fixed);
     size = align_up(size, mmu::page_size);
     auto start = reinterpret_cast<uintptr_t>(addr);
-    auto* vma = new mmu::anon_vma(addr_range(start, start + size), perm, flags);
+    vma* vma;
+#if CONF_fork
+    // MAP_HUGETLB populates all of its memory now, and a clone counts the
+    // mappings of each page, so that doesn't need an object.
+    if ((flags & mmap_shared) && !(flags & mmap_huge)) {
+        auto f = make_file<shared_anon_file>();
+        vma = f->mmap(addr_range(start, start + size), flags, perm, 0).release();
+    } else
+#endif
+    vma = new mmu::anon_vma(addr_range(start, start + size), perm, flags);
     PREVENT_STACK_PAGE_FAULT
     SCOPE_LOCK(cur_vma_list_mutex().for_write());
     auto v = (void*) allocate(vma, start, size, search);
@@ -2351,6 +2363,7 @@ bool shm_file::map_page(uintptr_t offset, hw_ptep<0> ptep, pt_element<0> pte, bo
 {
     uintptr_t hp_off = align_down(offset, huge_page_size);
 
+    pte.set_sw_bit(pte_shared, true);
     return write_pte(static_cast<char*>(page(hp_off)) + offset - hp_off, ptep, pte);
 }
 
@@ -2360,6 +2373,7 @@ bool shm_file::map_page(uintptr_t offset, hw_ptep<1> ptep, pt_element<1> pte, bo
 
     assert(hp_off == offset);
 
+    pte.set_sw_bit(pte_shared, true);
     return write_pte(static_cast<char*>(page(hp_off)) + offset - hp_off, ptep, pte);
 }
 
@@ -2373,6 +2387,96 @@ bool shm_file::put_page(void *addr, uintptr_t offset, hw_ptep<1> ptep) {
     clear_pte(ptep);
     return false;
 }
+
+#if CONF_fork
+shared_anon_file::shared_anon_file()
+    : special_file(FREAD | FWRITE, DTYPE_UNSPEC)
+{
+}
+
+int shared_anon_file::stat(struct stat* buf)
+{
+    memset(buf, 0, sizeof(*buf));
+    // No page is past the end, also after mremap() made the mapping larger.
+    buf->st_size = std::numeric_limits<off_t>::max();
+    return 0;
+}
+
+std::unique_ptr<file_vma> shared_anon_file::mmap(addr_range range, unsigned flags, unsigned perm, off_t offset)
+{
+    auto v = map_file_mmap(this, range, flags, perm, offset);
+    v->_flags = flags;   // without mmap_small
+    return v;
+}
+
+// The zeroed page that @s points to.  Several threads can get here at once for
+// the same slot, and then use the page of the first.
+void *shared_anon_file::get_or_allocate(slot& s)
+{
+    void *p = s.load(std::memory_order_acquire);
+    if (p) {
+        return p;
+    }
+    void *fresh = memory::alloc_page();
+    memset(fresh, 0, page_size);
+    if (s.compare_exchange_strong(p, fresh, std::memory_order_acq_rel)) {
+        return fresh;
+    }
+    memory::free_page(fresh);
+    return p;
+}
+
+void *shared_anon_file::page(uintptr_t offset)
+{
+    uintptr_t n = offset >> page_size_shift;
+    unsigned level = 0;
+    while (n >> (pte_per_page_shift * (level + 1))) {
+        level++;
+    }
+    assert(level < levels);
+    slot *s = &_roots[level];
+    do {
+        auto node = static_cast<slot*>(get_or_allocate(*s));
+        s = &node[(n >> (pte_per_page_shift * level)) % pte_per_page];
+    } while (level--);
+    return get_or_allocate(*s);
+}
+
+bool shared_anon_file::map_page(uintptr_t offset, hw_ptep<0> ptep, pt_element<0> pte, bool write, bool shared)
+{
+    pte.set_sw_bit(pte_shared, true);
+    return write_pte(page(offset), ptep, pte);
+}
+
+bool shared_anon_file::put_page(void *addr, uintptr_t offset, hw_ptep<0> ptep)
+{
+    clear_pte(ptep);
+    return false;
+}
+
+void shared_anon_file::free_tree(void *node, unsigned level)
+{
+    for (unsigned i = 0; i < pte_per_page; i++) {
+        void *p = static_cast<slot*>(node)[i].load(std::memory_order_relaxed);
+        if (p && level) {
+            free_tree(p, level - 1);
+        } else if (p) {
+            memory::free_page(p);
+        }
+    }
+    memory::free_page(node);
+}
+
+int shared_anon_file::close()
+{
+    for (unsigned level = 0; level < levels; level++) {
+        if (void *root = _roots[level].load(std::memory_order_acquire)) {
+            free_tree(root, level);
+        }
+    }
+    return 0;
+}
+#endif
 
 // Give each shared-memory object its own inode number, so that two
 // objects don't look like the same file to code that compares st_dev and
