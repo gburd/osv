@@ -66,9 +66,11 @@ struct vma_range_compare {
     }
 };
 
+typedef std::set<vma_range, vma_range_compare> vma_range_set_type;
+
 //Set of all vma ranges - both linear and non-linear ones
 __attribute__((init_priority((int)init_prio::vma_range_set)))
-std::set<vma_range, vma_range_compare> vma_range_set;
+vma_range_set_type vma_range_set;
 rwlock_t vma_range_set_mutex;
 
 struct linear_vma_compare {
@@ -102,7 +104,9 @@ typedef boost::intrusive::set<vma,
                               > vma_list_base;
 
 struct vma_list_type : vma_list_base {
-    vma_list_type() {
+    // @ranges is the set of ranges that goes with this list.
+    vma_list_type(vma_range_set_type *ranges = &vma_range_set,
+                  rwlock_t *ranges_mutex = &vma_range_set_mutex) {
         // insert markers for the edges of allocatable area
         // simplifies searches
         auto lower_edge = new anon_vma(addr_range(lower_vma_limit, lower_vma_limit), 0, 0);
@@ -110,9 +114,9 @@ struct vma_list_type : vma_list_base {
         auto upper_edge = new anon_vma(addr_range(upper_vma_limit, upper_vma_limit), 0, 0);
         insert(*upper_edge);
 
-        WITH_LOCK(vma_range_set_mutex.for_write()) {
-            vma_range_set.insert(vma_range(lower_edge));
-            vma_range_set.insert(vma_range(upper_edge));
+        WITH_LOCK(ranges_mutex->for_write()) {
+            ranges->insert(vma_range(lower_edge));
+            ranges->insert(vma_range(upper_edge));
         }
     }
 };
@@ -141,25 +145,36 @@ rwlock_t vma_list_mutex;
 struct address_space {
     vma_list_type *vmas;
     rwlock_t *vmas_mutex;
+    vma_range_set_type *ranges;
+    rwlock_t *ranges_mutex;
     // The entry that points to the top-level table.
     pt_element<4> *top;
 
     // What a child owns, and the members above point to.
+    std::unique_ptr<vma_range_set_type> owned_ranges;
+    std::unique_ptr<rwlock_t> owned_ranges_mutex;
     std::unique_ptr<vma_list_type> owned_vmas;
     std::unique_ptr<rwlock_t> owned_mutex;
     pt_element<4> owned_top;
 
-    address_space(vma_list_type *vmas, rwlock_t *vmas_mutex, pt_element<4> *top)
-        : vmas(vmas), vmas_mutex(vmas_mutex), top(top) {}
+    address_space(vma_list_type *vmas, rwlock_t *vmas_mutex,
+                  vma_range_set_type *ranges, rwlock_t *ranges_mutex,
+                  pt_element<4> *top)
+        : vmas(vmas), vmas_mutex(vmas_mutex), ranges(ranges)
+        , ranges_mutex(ranges_mutex), top(top) {}
 
     // A child with the top-level table @pml4 and no mappings yet.
     explicit address_space(phys pml4)
-        : owned_vmas(new vma_list_type())
+        : owned_ranges(new vma_range_set_type())
+        , owned_ranges_mutex(new rwlock_t())
+        , owned_vmas(new vma_list_type(owned_ranges.get(), owned_ranges_mutex.get()))
         , owned_mutex(new rwlock_t())
         , owned_top(make_intermediate_pte(hw_ptep<4>::force(&owned_top), pml4))
     {
         vmas = owned_vmas.get();
         vmas_mutex = owned_mutex.get();
+        ranges = owned_ranges.get();
+        ranges_mutex = owned_ranges_mutex.get();
         top = &owned_top;
     }
 };
@@ -168,7 +183,8 @@ struct address_space {
 pt_element<4> *kernel_pml4();
 
 __attribute__((init_priority((int)init_prio::vma_list)))
-static address_space kernel_as{&vma_list, &vma_list_mutex, kernel_pml4()};
+static address_space kernel_as{&vma_list, &vma_list_mutex, &vma_range_set,
+                               &vma_range_set_mutex, kernel_pml4()};
 
 address_space *kernel_address_space()
 {
@@ -193,6 +209,29 @@ pt_element<4> *current_pt_root()
     auto as = current_address_space();
     return as == &kernel_as ? kernel_pml4() : as->top;
 }
+
+// The mappings of the current thread's address space.
+static inline vma_list_type &cur_vma_list()
+{
+    return *current_address_space()->vmas;
+}
+static inline rwlock_t &cur_vma_list_mutex()
+{
+    return *current_address_space()->vmas_mutex;
+}
+static inline vma_range_set_type &cur_vma_range_set()
+{
+    return *current_address_space()->ranges;
+}
+static inline rwlock_t &cur_vma_range_set_mutex()
+{
+    return *current_address_space()->ranges_mutex;
+}
+#else
+static inline vma_list_type &cur_vma_list() { return vma_list; }
+static inline rwlock_t &cur_vma_list_mutex() { return vma_list_mutex; }
+static inline vma_range_set_type &cur_vma_range_set() { return vma_range_set; }
+static inline rwlock_t &cur_vma_range_set_mutex() { return vma_range_set_mutex; }
 #endif
 
 // A mutex serializing modifications to the high part of the page table
@@ -367,8 +406,8 @@ struct page_allocator {
 
 unsigned long all_vmas_size()
 {
-    SCOPE_LOCK(vma_list_mutex.for_read());
-    return std::accumulate(vma_list.begin(), vma_list.end(), size_t(0), [](size_t s, vma& v) { return s + v.size(); });
+    SCOPE_LOCK(cur_vma_list_mutex().for_read());
+    return std::accumulate(cur_vma_list().begin(), cur_vma_list().end(), size_t(0), [](size_t s, vma& v) { return s + v.size(); });
 }
 
 void clamp(uintptr_t& vstart1, uintptr_t& vend1,
@@ -1016,7 +1055,8 @@ public:
 // The complexity is logarithmic in the number of vmas in vma_list.
 static inline vma_list_type::iterator
 find_intersecting_vma(uintptr_t addr) {
-    auto vma = vma_list.lower_bound(addr, addr_compare());
+    auto &vmas = cur_vma_list();
+    auto vma = vmas.lower_bound(addr, addr_compare());
     if (vma->start() == addr) {
         return vma;
     }
@@ -1025,7 +1065,7 @@ find_intersecting_vma(uintptr_t addr) {
     if (addr >= vma->start() && addr < vma->end()) {
         return vma;
     } else {
-        return vma_list.end();
+        return vmas.end();
     }
 }
 
@@ -1037,10 +1077,11 @@ find_intersecting_vma(uintptr_t addr) {
 static inline std::pair<vma_list_type::iterator, vma_list_type::iterator>
 find_intersecting_vmas(const addr_range& r)
 {
+    auto &vmas = cur_vma_list();
     if (r.end() <= r.start()) { // empty range, so nothing matches
-        return {vma_list.end(), vma_list.end()};
+        return {vmas.end(), vmas.end()};
     }
-    auto start = vma_list.lower_bound(r.start(), addr_compare());
+    auto start = vmas.lower_bound(r.start(), addr_compare());
     if (start->start() > r.start()) {
         // The previous vma might also intersect with our range if it ends
         // after our range's start.
@@ -1052,11 +1093,11 @@ find_intersecting_vmas(const addr_range& r)
     // If the start vma is actually beyond the end of the search range,
     // there is no intersection.
     if (start->start() >= r.end()) {
-        return {vma_list.end(), vma_list.end()};
+        return {vmas.end(), vmas.end()};
     }
     // end is the first vma starting >= r.end(), so any previous vma (after
     // start) surely started < r.end() so is part of the intersection.
-    auto end = vma_list.lower_bound(r.end(), addr_compare());
+    auto end = vmas.lower_bound(r.end(), addr_compare());
     return {start, end};
 }
 
@@ -1102,10 +1143,11 @@ uintptr_t find_hole(uintptr_t start, uintptr_t size)
     bool small = size < huge_page_size;
     uintptr_t good_enough = 0;
 
-    SCOPE_LOCK(vma_range_set_mutex.for_read());
+    auto &ranges = cur_vma_range_set();
+    SCOPE_LOCK(cur_vma_range_set_mutex().for_read());
     //Find first vma range which starts before the start parameter or is the 1st one
-    auto p = std::lower_bound(vma_range_set.begin(), vma_range_set.end(), start, vma_range_addr_compare());
-    if (p != vma_range_set.begin()) {
+    auto p = std::lower_bound(ranges.begin(), ranges.end(), start, vma_range_addr_compare());
+    if (p != ranges.begin()) {
         --p;
     }
     auto n = std::next(p);
@@ -1151,9 +1193,9 @@ ulong evacuate(uintptr_t start, uintptr_t end)
                 memory::stats::on_jvm_heap_free(size);
             }
 #endif
-            vma_list.erase(dead);
-            WITH_LOCK(vma_range_set_mutex.for_write()) {
-                vma_range_set.erase(vma_range(&dead));
+            cur_vma_list().erase(dead);
+            WITH_LOCK(cur_vma_range_set_mutex().for_write()) {
+                cur_vma_range_set().erase(vma_range(&dead));
             }
             delete &dead;
         }
@@ -1310,9 +1352,9 @@ uintptr_t allocate(vma *v, uintptr_t start, size_t size, bool search)
     }
     v->set(start, start+size);
 
-    vma_list.insert(*v);
-    WITH_LOCK(vma_range_set_mutex.for_write()) {
-        vma_range_set.insert(vma_range(v));
+    cur_vma_list().insert(*v);
+    WITH_LOCK(cur_vma_range_set_mutex().for_write()) {
+        cur_vma_range_set().insert(vma_range(v));
     }
 
     return start;
@@ -1397,7 +1439,7 @@ static void hugepage(void* addr, size_t length)
 error advise(void* addr, size_t size, int advice)
 {
     PREVENT_STACK_PAGE_FAULT
-    WITH_LOCK(vma_list_mutex.for_write()) {
+    WITH_LOCK(cur_vma_list_mutex().for_write()) {
         if (!ismapped(addr, size)) {
             return make_error(ENOMEM);
         }
@@ -1440,7 +1482,7 @@ void* map_anon(const void* addr, size_t size, unsigned flags, unsigned perm)
     auto start = reinterpret_cast<uintptr_t>(addr);
     auto* vma = new mmu::anon_vma(addr_range(start, start + size), perm, flags);
     PREVENT_STACK_PAGE_FAULT
-    SCOPE_LOCK(vma_list_mutex.for_write());
+    SCOPE_LOCK(cur_vma_list_mutex().for_write());
     auto v = (void*) allocate(vma, start, size, search);
     if (flags & mmap_populate) {
         auto mapped = populate_vma<account_opt::yes>(vma, v, size);
@@ -1476,7 +1518,7 @@ void* map_file(const void* addr, size_t size, unsigned flags, unsigned perm,
     auto *vma = f->mmap(addr_range(start, start + size), flags | mmap_file, perm, offset).release();
     void *v;
     PREVENT_STACK_PAGE_FAULT
-    WITH_LOCK(vma_list_mutex.for_write()) {
+    WITH_LOCK(cur_vma_list_mutex().for_write()) {
         v = (void*) allocate(vma, start, size, search);
         if (flags & mmap_populate) {
             populate_vma(vma, v, std::min(size, align_up(::size(f), page_size)));
@@ -1510,9 +1552,9 @@ static mremap_src inspect_mremap_src(uintptr_t start, size_t size, size_t grow)
 {
     mremap_src s{};
     PREVENT_STACK_PAGE_FAULT
-    SCOPE_LOCK(vma_list_mutex.for_read());
+    SCOPE_LOCK(cur_vma_list_mutex().for_read());
     auto i = find_intersecting_vma(start);
-    if (i == vma_list.end() ||
+    if (i == cur_vma_list().end() ||
         i->start() > start || i->end() < start + size) {
         s.ok = false;
         return s;
@@ -1610,7 +1652,7 @@ void* mremap(void* old_addr, size_t old_size, size_t new_size, unsigned flags)
         bool grew = false;
         {
             PREVENT_STACK_PAGE_FAULT
-            WITH_LOCK(vma_list_mutex.for_write()) {
+            WITH_LOCK(cur_vma_list_mutex().for_write()) {
                 if (range_is_free(old_end, old_end + grow)) {
                     addr_range tr(old_end, old_end + grow);
                     // Build the vma exactly as map_file()/map_anon() do (via
@@ -1773,12 +1815,12 @@ void vm_fault(uintptr_t addr, exception_frame* ef)
     // The signal reports the faulting address itself, as on Linux.
     uintptr_t fault_addr = addr;
     addr = align_down(addr, mmu::page_size);
-    WITH_LOCK(vma_list_mutex.for_read()) {
+    WITH_LOCK(cur_vma_list_mutex().for_read()) {
         auto vma = find_intersecting_vma(addr);
         // find_intersecting_vma() can also return one of the empty markers
         // at the edges of the address space - the one at 0 for any address
         // in the first page - which maps nothing.
-        bool mapped = vma != vma_list.end() && addr < vma->end();
+        bool mapped = vma != cur_vma_list().end() && addr < vma->end();
         if (!mapped || access_fault(*vma, ef->get_error())) {
             vm_sigsegv(fault_addr, mapped ? SEGV_ACCERR : SEGV_MAPERR, ef);
             trace_mmu_vm_fault_sigsegv(addr, ef->get_error(), "slow");
@@ -1844,13 +1886,13 @@ unsigned vma::flags() const
 
 void vma::update_flags(unsigned flag)
 {
-    assert(vma_list_mutex.wowned());
+    assert(cur_vma_list_mutex().wowned());
     _flags |= flag;
 }
 
 void vma::clear_flags(unsigned flag)
 {
-    assert(vma_list_mutex.wowned());
+    assert(cur_vma_list_mutex().wowned());
     _flags &= ~flag;
 }
 
@@ -1929,9 +1971,9 @@ void anon_vma::split(uintptr_t edge)
     }
     vma* n = new anon_vma(addr_range(edge, _range.end()), _perm, _flags);
     set(_range.start(), edge);
-    vma_list.insert(*n);
-    WITH_LOCK(vma_range_set_mutex.for_write()) {
-        vma_range_set.insert(vma_range(n));
+    cur_vma_list().insert(*n);
+    WITH_LOCK(cur_vma_range_set_mutex().for_write()) {
+        cur_vma_range_set().insert(vma_range(n));
     }
 }
 
@@ -2213,9 +2255,9 @@ void file_vma::split(uintptr_t edge)
     auto off = offset(edge);
     vma *n = _file->mmap(addr_range(edge, _range.end()), _flags, _perm, off).release();
     set(_range.start(), edge);
-    vma_list.insert(*n);
-    WITH_LOCK(vma_range_set_mutex.for_write()) {
-        vma_range_set.insert(vma_range(n));
+    cur_vma_list().insert(*n);
+    WITH_LOCK(cur_vma_range_set_mutex().for_write()) {
+        cur_vma_range_set().insert(vma_range(n));
     }
 }
 
@@ -2427,7 +2469,7 @@ void free_initial_memory_range(uintptr_t addr, size_t size)
 error mprotect(const void *addr, size_t len, unsigned perm)
 {
     PREVENT_STACK_PAGE_FAULT
-    SCOPE_LOCK(vma_list_mutex.for_write());
+    SCOPE_LOCK(cur_vma_list_mutex().for_write());
 
     if (!ismapped(addr, len)) {
         return make_error(ENOMEM);
@@ -2439,7 +2481,7 @@ error mprotect(const void *addr, size_t len, unsigned perm)
 error munmap(const void *addr, size_t length)
 {
     PREVENT_STACK_PAGE_FAULT
-    SCOPE_LOCK(vma_list_mutex.for_write());
+    SCOPE_LOCK(cur_vma_list_mutex().for_write());
 
     length = align_up(length, mmu::page_size);
     if (!ismapped(addr, length)) {
@@ -2452,7 +2494,7 @@ error munmap(const void *addr, size_t length)
 
 error msync(const void* addr, size_t length, int flags)
 {
-    SCOPE_LOCK(vma_list_mutex.for_read());
+    SCOPE_LOCK(cur_vma_list_mutex().for_read());
 
     if (!ismapped(addr, length)) {
         return make_error(ENOMEM);
@@ -2464,7 +2506,7 @@ error mincore(const void *addr, size_t length, unsigned char *vec)
 {
     char *end = align_up((char *)addr + length, page_size);
     char tmp;
-    SCOPE_LOCK(vma_list_mutex.for_read());
+    SCOPE_LOCK(cur_vma_list_mutex().for_read());
     if (!is_linear_mapped(addr, length) && !in_large_malloc_area(addr) &&
         !ismapped(addr, length)) {
         return make_error(ENOMEM);
@@ -2482,8 +2524,8 @@ error mincore(const void *addr, size_t length, unsigned char *vec)
 std::string procfs_maps()
 {
     std::string output;
-    WITH_LOCK(vma_list_mutex.for_read()) {
-        for (auto& vma : vma_list) {
+    WITH_LOCK(cur_vma_list_mutex().for_read()) {
+        for (auto& vma : cur_vma_list()) {
             // Skip the empty vmas that mark the edges of the list
             // (lower_vma_limit and upper_vma_limit): they aren't mappings,
             // and Linux never lists an empty range.
