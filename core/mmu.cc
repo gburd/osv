@@ -2894,8 +2894,40 @@ f_offset file_vma::offset(uintptr_t addr)
     return _offset + (addr - _range.start());
 }
 
+class shmat_vma : public file_vma {
+public:
+    shmat_vma(shm_file *f, addr_range range, unsigned perm, unsigned flags, off_t offset)
+        : file_vma(range, perm, flags, f, offset, new map_file_page_mmap(f, offset, true))
+        , _count(offset ? nullptr : &f->_attachments) {
+        // Only the first part counts, if mprotect() splits the mapping.
+        if (_count) {
+            ++*_count;
+        }
+    }
+    ~shmat_vma() {
+        if (_count) {
+            --*_count;
+        }
+    }
+private:
+    std::atomic<unsigned> *_count;
+};
+
+boost::intrusive_ptr<shm_file> shm_file::attached_at(const void *addr)
+{
+    SCOPE_LOCK(cur_vma_list_mutex().for_read());
+    auto v = find_intersecting_vma(reinterpret_cast<uintptr_t>(addr));
+    if (v == cur_vma_list().end() || v->addr() != addr || !v->has_flags(mmap_shmat)) {
+        return nullptr;
+    }
+    return static_cast<shm_file *>(static_cast<file_vma &>(*v).file().get());
+}
+
 std::unique_ptr<file_vma> shm_file::mmap(addr_range range, unsigned flags, unsigned perm, off_t offset)
 {
+    if (flags & mmap_shmat) {
+        return std::unique_ptr<file_vma>(new shmat_vma(this, range, perm, flags, offset));
+    }
     return map_file_mmap(this, range, flags, perm, offset);
 }
 

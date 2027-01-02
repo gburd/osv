@@ -236,6 +236,13 @@ public:
     virtual bool map_page(uintptr_t offset, hw_ptep<1> ptep, pt_element<1> pte, bool write, bool shared) override;
     virtual bool put_page(void *addr, uintptr_t offset, hw_ptep<0> ptep) override;
     virtual bool put_page(void *addr, uintptr_t offset, hw_ptep<1> ptep) override;
+    // How often shmat() attached this, counting each address space that has it.
+    unsigned attachments() const { return _attachments; }
+    // The object that shmat() attached at @addr in this address space, or null.
+    static boost::intrusive_ptr<shm_file> attached_at(const void *addr);
+private:
+    friend class shmat_vma;
+    std::atomic<unsigned> _attachments{0};
 };
 
 void* map_file(const void* addr, size_t size, unsigned flags, unsigned perm,

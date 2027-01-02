@@ -42,11 +42,9 @@ static std::unordered_map<std::string, fileref> posix_shm_objects;
 
 // Maps from custom key to shmid. IPC_PRIVATE are not stored here.
 static std::unordered_map<key_t, int> shmkeys;
-// Maps from mapped address to shmid. Used for detach.
-static std::unordered_map<const void*, int> shmmap;
 // What shmctl(IPC_STAT) reports for each segment shmget() created, keyed by
 // the segment's file, from shmget() until IPC_RMID.  shm_nattch is not kept
-// here: IPC_STAT counts the attachments in shmmap.  The key is never
+// here: the segment's file counts its attachments.  The key is never
 // dereferenced.  If a segment's id is close()d rather than removed, its
 // entry stays; every shm_file is created in this file, and each creation
 // replaces or erases the entry for its address, so a stale one is never read.
@@ -82,26 +80,19 @@ void *shmat(int shmid, const void *shmaddr, int shmflg)
         errno = EINVAL;
         return MAP_FAILED;
     }
-    // dup() the segment's file descriptor, to create another reference to
-    // the underlying shared memory segment, so that after an IPC_RMID the
-    // segment will survive until the last attachment is detached.
-    shmid = dup(shmid);
-    if (shmid < 0) {
-        return MAP_FAILED;
-    }
-
+    // The mapping holds a reference to the segment's file, so that after an
+    // IPC_RMID the segment will survive until the last attachment is detached.
     fileref f(fileref_from_fd(shmid));
     void *addr;
     try {
-        addr = mmu::map_file(shmaddr, size_t(::size(f)), mmu::mmap_shared | (shmaddr ? mmu::mmap_fixed : 0),
+        addr = mmu::map_file(shmaddr, size_t(::size(f)),
+                mmu::mmap_shared | mmu::mmap_shmat | (shmaddr ? mmu::mmap_fixed : 0),
                 (shmflg & SHM_RDONLY) ? mmu::perm_read : mmu::perm_rw, f, 0);
     } catch (error err) {
         err.to_libc(); // sets errno
-        close(shmid); // close the duplicate we created above
         return MAP_FAILED;
     }
     WITH_LOCK(shm_lock) {
-        shmmap.emplace(addr, shmid);
         if (auto ds = shm_stats_of(f)) {
             ds->shm_atime = time(nullptr);
             ds->shm_lpid = getpid();
@@ -144,16 +135,7 @@ int shmctl(int shmid, int cmd, struct shmid_ds *buf)
         if (auto ds = shm_stats_of(seg)) {
             *buf = *ds;
         }
-        // Each attachment holds its own dup() of the segment's fd, so count
-        // the attachments whose fd refers to the same file as shmid.
-        shmatt_t nattch = 0;
-        for (auto& e : shmmap) {
-            fileref f(fileref_from_fd(e.second));
-            if (f.get() == seg.get()) {
-                nattch++;
-            }
-        }
-        buf->shm_nattch = nattch;
+        buf->shm_nattch = static_cast<mmu::shm_file*>(seg.get())->attachments();
         return 0;
     }
     return libc_error(EINVAL);
@@ -161,25 +143,17 @@ int shmctl(int shmid, int cmd, struct shmid_ds *buf)
 
 int shmdt(const void *shmaddr)
 {
-    int fd;
+    auto f = mmu::shm_file::attached_at(shmaddr);
+    if (!f) {
+        return libc_error(EINVAL);
+    }
     WITH_LOCK(shm_lock) {
-        auto s = shmmap.find(shmaddr);
-        if (s == shmmap.end()) {
-            return libc_error(EINVAL);
-        }
-        fd = s->second;
-        shmmap.erase(s);
-        if (auto ds = shm_stats_of(fileref_from_fd(fd))) {
+        if (auto ds = shm_stats_of(f)) {
             ds->shm_dtime = time(nullptr);
             ds->shm_lpid = getpid();
         }
     }
-    fileref f(fileref_from_fd(fd));
     mmu::munmap(shmaddr, ::size(f));
-    // Close fd. It is a dup(), so the actual underlying shared memory
-    // segment will not be destroyed until the other duplicates are closed
-    // (i.e., IPC_RMID is used, and other attachments are detached).
-    close(fd);
     return 0;
 }
 
