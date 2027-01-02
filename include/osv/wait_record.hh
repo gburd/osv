@@ -9,6 +9,7 @@
 #define INCLUDED_OSV_WAIT_RECORD
 
 #include <osv/sched.hh>
+#include <osv/kernel_config_fork.h>
 
 // A "waiter" is simple synchronization object, with which one thread calling
 // waiter->wait() goes to sleep, and a second thread, which finds this waiter
@@ -90,6 +91,47 @@ struct wait_record : public waiter {
     explicit wait_record(sched::thread *t) : waiter(t), next(nullptr) { };
     using mutex = lockfree::mutex;
     void wake_lock(mutex* mtx) { t.load(std::memory_order_relaxed)->wake_lock(mtx, this); }
+};
+
+// Holds a T, such as a wait_record, that this thread puts in a queue, and that
+// another thread takes from there to wake this one.
+//
+// That thread can be in another address space, where the addresses of this
+// thread's stack have other memory.  So with fork() the T is not on the stack
+// but in the thread's TLS block, which is in the kernel's heap.  To allocate it
+// each time would not do: some callers wait for memory, or hold a lock that
+// malloc() takes, or can't sleep.
+//
+// A thread needs several at once: condvar::wait() locks a mutex while its own
+// wait_record is queued, and accesses a user_mutex, which can take a page fault
+// that waits for a lock and for the disk.
+template<typename T>
+class waiter_slot {
+public:
+#if CONF_fork
+    template<typename... Args>
+    explicit waiter_slot(Args&&... args)
+        : _t(*new (sched::take_waiter_slot()) T(std::forward<Args>(args)...)) {
+        static_assert(sizeof(T) <= sched::waiter_slot_size, "T is too large");
+    }
+    ~waiter_slot() {
+        _t.~T();
+        sched::release_waiter_slot(&_t);
+    }
+#else
+    template<typename... Args>
+    explicit waiter_slot(Args&&... args) : _t(std::forward<Args>(args)...) {}
+#endif
+    waiter_slot(const waiter_slot&) = delete;
+    waiter_slot& operator=(const waiter_slot&) = delete;
+    T& get() { return _t; }
+    const T& get() const { return _t; }
+private:
+#if CONF_fork
+    T& _t;
+#else
+    T _t;
+#endif
 };
 
 #endif /* INCLUDED_OSV_WAIT_RECORD */

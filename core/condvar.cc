@@ -22,7 +22,8 @@ int condvar::wait(mutex* user_mutex, sched::timer* tmr)
 {
     trace_condvar_wait(this);
     int ret = 0;
-    wait_record wr(sched::thread::current());
+    waiter_slot<wait_record> slot(sched::thread::current());
+    wait_record &wr = slot.get();
 
     _m.lock();
     if (!_waiters_fifo.oldest) {

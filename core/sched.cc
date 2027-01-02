@@ -2326,6 +2326,33 @@ thread_runtime::time_until(runtime_t target_local_runtime) const
     return thread_runtime::duration((thread_runtime::duration::rep) ret);
 }
 
+#if CONF_fork
+constexpr unsigned waiter_slots = 8;
+// Aligned by hand: the layout of static TLS depends on the alignment of the
+// kernel's TLS segment.
+static __thread char waiter_slot_buf[(waiter_slots + 1) * waiter_slot_size];
+static __thread unsigned waiter_slots_used;   // a bit for each
+
+static char *first_waiter_slot()
+{
+    return align_up(&waiter_slot_buf[0], waiter_slot_size);
+}
+
+void *take_waiter_slot()
+{
+    unsigned i = __builtin_ctz(~waiter_slots_used);
+    assert(i < waiter_slots);
+    waiter_slots_used |= 1u << i;
+    return first_waiter_slot() + i * waiter_slot_size;
+}
+
+void release_waiter_slot(void *slot)
+{
+    auto i = (static_cast<char *>(slot) - first_waiter_slot()) / waiter_slot_size;
+    waiter_slots_used &= ~(1u << i);
+}
+#endif
+
 void with_all_threads(std::function<void(thread &)> f) {
     WITH_LOCK(thread_map_mutex) {
         for (auto th : thread_map) {

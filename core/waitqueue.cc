@@ -17,27 +17,29 @@ namespace sched {
 
 void wait_object<waitqueue>::arm()
 {
+    auto wr = &_wr.get();
     auto& fifo = _wq._waiters_fifo;
     if (!fifo.oldest) {
-        fifo.oldest = &_wr;
+        fifo.oldest = wr;
     } else {
-        fifo.newest->next = &_wr;
+        fifo.newest->next = wr;
     }
-    fifo.newest = &_wr;
+    fifo.newest = wr;
 }
 
 void wait_object<waitqueue>::disarm()
 {
+    auto wr = &_wr.get();
     auto& fifo = _wq._waiters_fifo;
-    if (_wr.woken()) {
+    if (wr->woken()) {
         return;
     }
     // wr is still in the linked list, so remove it:
     wait_record** pnext = &fifo.oldest;
     wait_record* newest = nullptr;
     while (*pnext) {
-        if (&_wr == *pnext) {
-            *pnext = _wr.next;
+        if (wr == *pnext) {
+            *pnext = wr->next;
             if (!*pnext) {
                 fifo.newest = newest;
             }

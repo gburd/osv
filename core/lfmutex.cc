@@ -49,9 +49,10 @@ void mutex::lock()
     // If we're here still here the lock is owned by a different thread.
     // Put this thread in a waiting queue, so it will eventually be woken
     // when another thread releases the lock.
-    // Note "waiter" is on the stack, so we must not return before making sure
-    // it was popped from waitqueue (by another thread or by us.)
-    wait_record waiter(current);
+    // Note that "waiter" goes away when we return, so we must not do that before
+    // making sure it was popped from waitqueue (by another thread or by us.)
+    waiter_slot<wait_record> slot(current);
+    wait_record &waiter = slot.get();
     waitqueue.push(&waiter);
 
     // The "Responsibility Hand-Off" protocol where a lock() picks from

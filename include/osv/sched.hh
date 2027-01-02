@@ -1646,6 +1646,13 @@ inline void migrate_enable()
 // this function should be used sparingly, e.g., for debugging.
 void with_all_threads(std::function<void(sched::thread &)>);
 
+#if CONF_fork
+// See waiter_slot in osv/wait_record.hh.
+constexpr size_t waiter_slot_size = 64;
+void *take_waiter_slot();
+void release_waiter_slot(void *slot);
+#endif
+
 // with_thread_by_id(id, f) finds the thread with the given id, and calls
 // the given function f() for it. A pointer to the thread is passed, or a
 // null pointer if a thread with that id does not exist.

@@ -96,13 +96,13 @@ class wait_object<waitqueue> {
 public:
     wait_object(waitqueue& wq, mutex* mtx)
         : _wq(wq), _mtx(*mtx), _wr(sched::thread::current()) {}
-    bool poll() const { return _wr.woken(); }
+    bool poll() const { return _wr.get().woken(); }
     void arm();
     void disarm();
 private:
     waitqueue& _wq;
     mutex& _mtx;
-    wait_record _wr;
+    waiter_slot<wait_record> _wr;
 };
 
 }
