@@ -36,6 +36,7 @@
 #include <osv/defer.hh>
 #include <osv/dbg-alloc.hh>
 #include <osv/migration-lock.hh>
+#include <osv/wait_record.hh>
 #include <osv/export.h>
 
 #include <osv/kernel_config_lazy_stack.h>
@@ -1285,7 +1286,8 @@ void reclaimer_waiters::wait(size_t bytes)
         oom();
      }
 
-    wait_node wr;
+    waiter_slot<wait_node> slot;
+    wait_node &wr = slot.get();
     wr.owner = curr;
     wr.bytes = bytes;
     _waiters.push_back(wr);

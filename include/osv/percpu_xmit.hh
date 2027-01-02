@@ -499,7 +499,8 @@ lock:
         typename cpu_queue_type::value_type new_buff_desc = { get_ts(), cooky };
 
         while (!local_cpuq->push(new_buff_desc)) {
-            wait_record wr(sched::thread::current());
+            waiter_slot<wait_record> slot(sched::thread::current());
+            wait_record &wr = slot.get();
             local_cpuq->push_new_waiter(&wr);
 
             //
@@ -516,7 +517,7 @@ lock:
             // wait until dispatcher cleans it up and wakes us.
             //
             // All this is because we can't exit this function until dispatcher
-            // pop()s our wait_record since it's allocated on our stack.
+            // pop()s our wait_record, since its slot is then reused.
             //
             success = local_cpuq->push(new_buff_desc);
             if (success && !test_and_set_pending()) {

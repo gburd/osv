@@ -212,7 +212,8 @@ void rcu_defer(std::function<void ()>&& func)
             // buffers. Make sure to re-awake on the same CPU.
             // FIXME: We have a starvation possibility: another thread looping
             // on rcu_defer() can cause us to always find a full queue.
-            wait_record wr(sched::thread::current());
+            waiter_slot<wait_record> slot(sched::thread::current());
+            wait_record &wr = slot.get();
             wr.next = *percpu_waiting_defers;
             *percpu_waiting_defers = &wr;
             WITH_LOCK(migration_lock) {
@@ -230,7 +231,10 @@ void rcu_defer(std::function<void ()>&& func)
 
 void rcu_synchronize()
 {
-    semaphore s{0};
+    // The cleanup thread posts it, in address space 0, so it can't be on the
+    // stack.
+    std::unique_ptr<semaphore> sem(new semaphore(0));
+    semaphore &s = *sem;
     WITH_LOCK(migration_lock) {
         rcu_defer([](semaphore* s) { s->post(); }, &s);
         // rcu_defer() might not wake the cleanup thread until enough deferred
@@ -248,10 +252,11 @@ void rcu_synchronize()
 /// go away is preferable.
 void rcu_flush()
 {
-    semaphore s{0};
+    std::unique_ptr<semaphore> sem(new semaphore(0));   // as above
+    semaphore &s = *sem;
     for (auto c : sched::cpus) {
         std::unique_ptr<sched::thread> t(sched::thread::make([&] {
-            rcu_defer([&] { s.post(); });
+            rcu_defer([](semaphore* s) { s->post(); }, &s);
             // rcu_defer() might not wake the cleanup thread until enough deferred
             // callbacks have accumulated, so wake it up now.
             percpu_quiescent_state_thread->wake_from_kernel_or_with_irq_disabled();
