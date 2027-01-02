@@ -423,11 +423,16 @@ phys pt_root_phys(address_space *as);
 // Make a copy-on-write clone of the current address space.  MAP_SHARED memory
 // and the data of the filesystem drivers stay shared.  The stacks of other
 // threads are copied when the child writes to them, and until then show what
-// those threads write.
+// those threads write.  The caller has to as_release() the clone.
 address_space *clone_address_space();
 
-// Free a clone, in which no thread may run any more.
-void destroy_address_space(address_space *as);
+// A clone goes, with its memory, when its last user releases it.  Every thread
+// is a user of the address space it is in.  Address space 0 always stays.
+void as_hold(address_space *as);
+void as_release(address_space *as);
+
+// Load the page tables of @as on this CPU.  Preemption must be off.
+void load_address_space(address_space *as);
 
 // Make the stack of a new thread writable before the thread runs.  A clone that
 // was made before the thread existed can have made it copy-on-write.

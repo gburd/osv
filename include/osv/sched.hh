@@ -904,6 +904,9 @@ public:
 #if CONF_fork
     // A new thread starts in the address space of the thread that makes it.
     mmu::address_space *address_space() const { return _current_as; }
+    // Move a thread that isn't running to @as, or the current thread, if its
+    // stack is in the kernel's heap.
+    void set_address_space(mmu::address_space *as);
 #endif
 #ifdef __x86_64__
     unsigned long get_app_tcb() { return _tcb->app_tcb; }

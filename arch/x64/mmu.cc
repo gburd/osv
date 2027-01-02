@@ -154,6 +154,12 @@ void note_as_loaded(address_space *as, unsigned cpu)
     }
 }
 
+void load_address_space(address_space *as)
+{
+    note_as_loaded(as, sched::cpu::current()->id);
+    processor::write_cr3(pt_root_phys(as));
+}
+
 // Flush [va, va + len) of a child address space here, and on each other CPU
 // that may hold its entries: those in its mask that still have it loaded.
 // OSv uses neither PCID nor global pages, so a CPU that has loaded another

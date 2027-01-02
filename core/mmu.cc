@@ -154,6 +154,8 @@ struct address_space {
     rwlock_t *ranges_mutex;
     // The entry that points to the top-level table.
     pt_element<4> *top;
+    // See as_hold().
+    std::atomic<unsigned> users{1};
     // The CPUs that may hold TLB entries of this address space.
     std::atomic<u64> cpu_mask[sched::max_cpus / 64] = {};
 
@@ -1993,7 +1995,7 @@ static void write_back(address_space *as, file_vma &v)
     });
 }
 
-void destroy_address_space(address_space *as)
+static void destroy_address_space(address_space *as)
 {
     for_pagecache_pages(as, pagecache::release_mappings);
     for (auto &v : *as->vmas) {
@@ -2005,6 +2007,21 @@ void destroy_address_space(address_space *as)
                   pml4_app_first, pml4_app_last + 1);
     as->vmas->clear_and_dispose([] (vma *v) { delete v; });
     delete as;
+}
+
+void as_hold(address_space *as)
+{
+    if (as != &kernel_as) {
+        as->users.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void as_release(address_space *as)
+{
+    if (as != &kernel_as && as->users.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        assert(as != current_address_space());
+        destroy_address_space(as);
+    }
 }
 
 // A thread is about to run on [start, start + size), memory that an earlier

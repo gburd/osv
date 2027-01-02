@@ -1301,6 +1301,7 @@ thread::thread(std::function<void ()> func, attr attr, bool main, bool app)
 #if CONF_fork
     _current_as = s_current ? s_current->_current_as
                             : mmu::kernel_address_space();
+    mmu::as_hold(_current_as);
 #endif
     if (!main && sched::s_current) {
         auto app = application::get_current().get();
@@ -1446,7 +1447,32 @@ thread::~thread()
     free_tcb();
     free_syscall_stack();
     rcu_dispose(_detached_state.release());
+#if CONF_fork
+    mmu::as_release(_current_as);
+#endif
 }
+
+#if CONF_fork
+void thread::set_address_space(mmu::address_space *as)
+{
+    auto old = _current_as;
+    if (as == old) {
+        return;
+    }
+    mmu::as_hold(as);
+    if (this == current()) {
+        // A context switch in between would run this thread in @as, or not,
+        // depending on which thread runs before it.
+        WITH_LOCK(preempt_lock) {
+            _current_as = as;
+            mmu::load_address_space(as);
+        }
+    } else {
+        _current_as = as;
+    }
+    mmu::as_release(old);
+}
+#endif
 
 void thread::start()
 {
@@ -2076,7 +2102,14 @@ void thread::reaper::reap()
                 auto z = _zombies.front();
                 _zombies.pop_front();
                 z->join();
+#if CONF_fork
+                // The cleanup can unmap the thread's stack.
+                current()->set_address_space(z->address_space());
                 z->_cleanup();
+                current()->set_address_space(mmu::kernel_address_space());
+#else
+                z->_cleanup();
+#endif
             }
         }
     }
