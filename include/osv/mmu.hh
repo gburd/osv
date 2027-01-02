@@ -22,6 +22,7 @@
 #include <osv/trace.hh>
 #include <osv/kernel_config_memory_debug.h>
 #include <osv/kernel_config_memory_jvm_balloon.h>
+#include <osv/kernel_config_fork.h>
 
 struct exception_frame;
 #if CONF_memory_jvm_balloon
@@ -375,6 +376,19 @@ void vcleanup(void* addr, size_t size);
 error  advise(void* addr, size_t size, int advice);
 
 void vm_fault(uintptr_t addr, exception_frame* ef);
+
+#if CONF_fork
+// A page table and the mappings in it.  Each thread runs in one.  The kernel
+// and the first application share one, called address space 0.
+struct address_space;
+
+address_space *kernel_address_space();
+// The address space of the current thread.
+address_space *current_address_space();
+
+// The physical address of an address space's top-level page table.
+phys pt_root_phys(address_space *as);
+#endif
 
 std::string procfs_maps();
 std::string sysfs_linear_maps();

@@ -75,6 +75,10 @@ namespace elf {
     struct tls_data;
 }
 
+namespace mmu {
+    struct address_space;
+}
+
 namespace osv {
 
 class application;
@@ -892,10 +896,15 @@ private:
     bool _app;
     std::shared_ptr<osv::application_runtime> _app_runtime;
 #if CONF_fork
+    mmu::address_space *_current_as;
     stack_info _fork_stack;   // see get_running_stack_info()
 #endif
 public:
     void destroy();
+#if CONF_fork
+    // A new thread starts in the address space of the thread that makes it.
+    mmu::address_space *address_space() const { return _current_as; }
+#endif
 #ifdef __x86_64__
     unsigned long get_app_tcb() { return _tcb->app_tcb; }
     void set_app_tcb(unsigned long tcb) { _tcb->app_tcb = tcb; }

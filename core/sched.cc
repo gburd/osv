@@ -6,6 +6,7 @@
  */
 
 #include <osv/sched.hh>
+#include <osv/mmu.hh>
 #include <list>
 #include <osv/mutex.h>
 #include <osv/rwlock.h>
@@ -1297,6 +1298,10 @@ thread::thread(std::function<void ()> func, attr attr, bool main, bool app)
 {
     trace_thread_create(this);
 
+#if CONF_fork
+    _current_as = s_current ? s_current->_current_as
+                            : mmu::kernel_address_space();
+#endif
     if (!main && sched::s_current) {
         auto app = application::get_current().get();
         if (override_current_app) {

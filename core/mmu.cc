@@ -7,6 +7,7 @@
 
 #include <osv/mmu.hh>
 #include <osv/mempool.hh>
+#include <osv/sched.hh>
 #include "processor.hh"
 #include <osv/debug.hh>
 #include "exceptions.hh"
@@ -123,6 +124,76 @@ vma_list_type vma_list;
 // anything that may add, remove, split vma, zaps pte or changes pte permission
 // should hold the lock for write
 rwlock_t vma_list_mutex;
+
+#if CONF_fork
+// The address spaces of fork children.
+//
+// An address_space has a page table and a list of mappings.  Address space 0
+// is the one OSv boots with: it has the page table of arch/x64/mmu.cc and the
+// global vma_list, and the kernel and the first application run in it.
+//
+// The top-level page table has 512 slots of 512 GiB each:
+//   slot 0         OSv's code and data (mapped at 1 GiB)
+//   slots 1-127    the application: ELF objects from slot 32, mmap() from 64
+//   slots 128-511  the kernel's linear map, its heap and devices
+// Only slots 1-127 can differ between address spaces.  The others hold the
+// same entries in all of them.
+struct address_space {
+    vma_list_type *vmas;
+    rwlock_t *vmas_mutex;
+    // The entry that points to the top-level table.
+    pt_element<4> *top;
+
+    // What a child owns, and the members above point to.
+    std::unique_ptr<vma_list_type> owned_vmas;
+    std::unique_ptr<rwlock_t> owned_mutex;
+    pt_element<4> owned_top;
+
+    address_space(vma_list_type *vmas, rwlock_t *vmas_mutex, pt_element<4> *top)
+        : vmas(vmas), vmas_mutex(vmas_mutex), top(top) {}
+
+    // A child with the top-level table @pml4 and no mappings yet.
+    explicit address_space(phys pml4)
+        : owned_vmas(new vma_list_type())
+        , owned_mutex(new rwlock_t())
+        , owned_top(make_intermediate_pte(hw_ptep<4>::force(&owned_top), pml4))
+    {
+        vmas = owned_vmas.get();
+        vmas_mutex = owned_mutex.get();
+        top = &owned_top;
+    }
+};
+
+// The entry of address space 0 (see arch/x64/mmu.cc).
+pt_element<4> *kernel_pml4();
+
+__attribute__((init_priority((int)init_prio::vma_list)))
+static address_space kernel_as{&vma_list, &vma_list_mutex, kernel_pml4()};
+
+address_space *kernel_address_space()
+{
+    return &kernel_as;
+}
+
+address_space *current_address_space()
+{
+    // Early in the boot there is no current thread.
+    auto t = sched::thread::current();
+    return t ? t->address_space() : &kernel_as;
+}
+
+phys pt_root_phys(address_space *as)
+{
+    return as->top->next_pt_addr();
+}
+
+pt_element<4> *current_pt_root()
+{
+    // Address space 0's constructor may not have run yet.
+    auto as = current_address_space();
+    return as == &kernel_as ? kernel_pml4() : as->top;
+}
+#endif
 
 // A mutex serializing modifications to the high part of the page table
 // (linear map, etc.) which are not part of vma_list.
