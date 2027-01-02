@@ -96,6 +96,7 @@ enum {
     mmap_file        = 1ul << 7,
     mmap_stack       = 1ul << 8,
     mmap_huge        = 1ul << 9,    // MAP_HUGETLB: require huge pages, fail if unavailable
+    mmap_driver      = 1ul << 10,   // data of a filesystem driver, the same in all address spaces
 };
 
 enum {
