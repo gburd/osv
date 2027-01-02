@@ -12,6 +12,8 @@
 #include <unordered_map>
 #include <memory>
 #include <osv/sched.hh>
+#include <osv/mmu.hh>
+#include <osv/pid.h>
 #include <osv/mutex.h>
 #include <osv/condvar.h>
 #include <osv/app.hh>
@@ -36,10 +38,14 @@ namespace fork {
 
 namespace {
 
+// The parent_pid of a child that outlived its parent.
+constexpr pid_t no_parent = 0;
+
 struct child_state {
     pid_t parent_pid;
     bool exited = false;
     int status = 0;              // encoded: (exit_code & 0xff) << 8, or signal
+    mmu::address_space *as;      // valid until the child has exited
 };
 
 mutex g_lock;
@@ -54,11 +60,12 @@ pid_t current_pid()
 
 } // anonymous namespace
 
-void register_child(pid_t child_pid, pid_t parent_pid)
+void register_child(pid_t child_pid, pid_t parent_pid, mmu::address_space *as)
 {
     SCOPE_LOCK(g_lock);
     auto st = std::make_shared<child_state>();
     st->parent_pid = parent_pid;
+    st->as = as;
     g_children[child_pid] = st;
 }
 
@@ -77,11 +84,37 @@ void child_exited(pid_t child_pid, int status)
         it->second->exited = true;
         it->second->status = status;
         parent = it->second->parent_pid;
+        if (parent == no_parent) {
+            g_children.erase(it);
+        }
+        // Nobody will wait for the children of this one.
+        for (auto i = g_children.begin(); i != g_children.end(); ) {
+            if (i->second->parent_pid == child_pid) {
+                i->second->parent_pid = no_parent;
+                if (i->second->exited) {
+                    i = g_children.erase(i);
+                    continue;
+                }
+            }
+            ++i;
+        }
         g_cv.wake_all();
     }
     // Notify the parent, Linux-style, that a child changed state.
-    (void)parent;
-    kill(getpid(), SIGCHLD);
+    if (parent != no_parent) {
+        kill(parent, SIGCHLD);
+    }
+}
+
+mmu::address_space *hold_address_space(pid_t child_pid)
+{
+    SCOPE_LOCK(g_lock);
+    auto it = g_children.find(child_pid);
+    if (it == g_children.end() || it->second->exited) {
+        return nullptr;
+    }
+    mmu::as_hold(it->second->as);
+    return it->second->as;
 }
 
 bool exit_current_child(int status)
@@ -188,7 +221,7 @@ pid_t fork(void)
 
     // Register the child BEFORE starting it so a fast child->exit cannot race
     // ahead of the parent's bookkeeping.
-    fork::register_child(cpid, parent);
+    fork::register_child(cpid, parent, child->address_space());
 
     // Single cleanup, run by the thread reaper once the (detached) child has
     // fully terminated: free the copied user stack, record a default status if

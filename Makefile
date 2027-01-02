@@ -2105,7 +2105,6 @@ libc += unistd/sync.o
 libc += unistd/getpgid.o
 libc += unistd/setpgid.o
 libc += unistd/getpgrp.o
-libc += unistd/getppid.o
 libc += unistd/getsid.o
 libc += unistd/ttyname_r.o
 musl += unistd/ttyname.o

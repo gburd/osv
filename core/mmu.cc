@@ -8,6 +8,7 @@
 #include <osv/mmu.hh>
 #include <osv/mempool.hh>
 #include <osv/elf.hh>
+#include <osv/pid.h>
 #include <limits>
 #include <osv/sched.hh>
 #include "processor.hh"
@@ -158,6 +159,7 @@ struct address_space {
     pt_element<4> *top;
     // See as_hold().
     std::atomic<unsigned> users{1};
+    process_ids ids{OSV_PID, OSV_PID};
     // See elf::object::visible_here().
     u64 elf_loads = std::numeric_limits<u64>::max();
     // The CPUs that may hold TLB entries of this address space.
@@ -221,6 +223,11 @@ pt_element<4> *current_pt_root()
     // Address space 0's constructor may not have run yet.
     auto as = current_address_space();
     return as == &kernel_as ? kernel_pml4() : as->top;
+}
+
+process_ids &address_space_ids(address_space *as)
+{
+    return as->ids;
 }
 
 u64 visible_elf_loads()

@@ -11,6 +11,10 @@
 #include <sys/types.h>
 #include <osv/app.hh>
 
+namespace mmu {
+    struct address_space;
+}
+
 // fork() emulation on OSv.
 //
 // OSv is a single-address-space unikernel with no MMU-enforced process
@@ -37,8 +41,13 @@ namespace fork {
 // the PARENT before the child thread is started, so the entry is present in the
 // registry by the time the parent (or the child's exit path) looks it up; this
 // ordering is what makes the wait*() lookup race-free.  Sets up the child's
-// exit hook so the parent's waitpid() can reap it.
-void register_child(pid_t child_pid, pid_t parent_pid);
+// exit hook so the parent's waitpid() can reap it.  The child's first thread
+// must be in @as.
+void register_child(pid_t child_pid, pid_t parent_pid, mmu::address_space *as);
+
+// The address space that @child_pid runs in, or null if there is no such child
+// or it has exited.  The caller has to mmu::as_release() it.
+mmu::address_space *hold_address_space(pid_t child_pid);
 
 // Record that child @child_pid exited with @status (encoded WIFEXITED-style),
 // wake any waiter, and raise SIGCHLD to the parent.  Called from the child's

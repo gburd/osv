@@ -21,6 +21,12 @@
 #include <osv/stubbing.hh>
 #include <osv/pid.h>
 #include <osv/export.h>
+#include <osv/pid.h>
+#include <osv/kernel_config_fork.h>
+#if CONF_fork
+#include <osv/fork.hh>
+#include <osv/mmu.hh>
+#endif
 #include <osv/kernel_config_lazy_stack.h>
 #include <osv/kernel_config_lazy_stack_invariant.h>
 
@@ -78,13 +84,26 @@ typedef std::list<sched::thread *> thread_list;
 static std::array<thread_list, nsignals> waiters;
 mutex waiters_mutex;
 
-int wake_up_signal_waiters(int signo)
+static bool in_process(sched::thread *t, mmu::address_space *as)
+{
+#if CONF_fork
+    return t->address_space() == as;
+#else
+    return true;
+#endif
+}
+
+// Wake the threads of the process with address space @as that wait for @signo.
+static int wake_up_signal_waiters(int signo, mmu::address_space *as)
 {
     SCOPE_LOCK(waiters_mutex);
     int woken = 0;
 
     unsigned sigidx = signo - 1;
     for (auto& t: waiters[sigidx]) {
+        if (!in_process(t, as)) {
+            continue;
+        }
         woken++;
         t->remote_thread_local_var<int>(thread_pending_signal) = signo;
         t->wake();
@@ -397,6 +416,23 @@ int osv_sigtimedwait(const sigset_t *set, siginfo_t *si,
 OSV_LIBC_API
 int kill(pid_t pid, int sig)
 {
+    mmu::address_space *as = nullptr;
+#if CONF_fork
+    // The handler runs in the address space of the process it is for.  All
+    // processes share one table of handlers, and are in one process group, of
+    // which only the first process gets the signals sent to the group.
+    bool to_child = pid > 0 && pid != OSV_PID;
+    if (to_child) {
+        as = osv::fork::hold_address_space(pid);
+    } else if (pid == OSV_PID || pid == 0 || pid == -1 || pid == -OSV_PID) {
+        as = mmu::kernel_address_space();
+    }
+    if (!as) {
+        errno = ESRCH;
+        return -1;
+    }
+    std::unique_ptr<mmu::address_space, void (*)(mmu::address_space *)> hold(as, mmu::as_release);
+#else
     // OSv only implements one process, whose pid is getpid().
     // Sending a signal to pid 0 or -1 is also fine, as it will also send a
     // signal to the same single process.  So is -getpid(): the process
@@ -406,6 +442,7 @@ int kill(pid_t pid, int sig)
         errno = ESRCH;
         return -1;
     }
+#endif
     if (sig == 0) {
         // kill() with signal 0 doesn't cause an actual signal 0, just
         // testing the pid.
@@ -432,21 +469,26 @@ int kill(pid_t pid, int sig)
         if (sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH) {
             return 0;
         }
+#if CONF_fork
+        // There is no way to end another process.
+        if (to_child && pid != getpid()) {
+            errno = EPERM;
+            return -1;
+        }
+#endif
         // Our default is to power off.
         debugf("Uncaught signal %d (\"%s\"). Powering off.\n",
                 sig, strsignal(sig));
         osv::poweroff();
     } else if(!is_sig_ign(signal_actions[sigidx])) {
-        if ((pid == OSV_PID) || (pid == 0) || (pid == -1) || (pid == -OSV_PID)) {
-            // This semantically means signalling everybody. So we will signal
-            // every thread that is waiting for this.
-            //
-            // The thread does not expect the signal handler to still be delivered,
-            // so if we wake up some folks (usually just the one waiter), we should
-            // not continue processing.
-            if (wake_up_signal_waiters(sig)) {
-                return 0;
-            }
+        // This semantically means signalling everybody in the process. So we
+        // will signal every thread that is waiting for this.
+        //
+        // The thread does not expect the signal handler to still be delivered,
+        // so if we wake up some folks (usually just the one waiter), we should
+        // not continue processing.
+        if (wake_up_signal_waiters(sig, as)) {
+            return 0;
         }
 
         // User-defined signal handler. Run it in a new thread. This isn't
@@ -479,6 +521,9 @@ int kill(pid_t pid, int sig)
             }
         }, sched::thread::attr().detached().stack(65536).name("signal_handler"),
                 false, true);
+#if CONF_fork
+        t->set_address_space(as);
+#endif
         t->start();
     }
     return 0;
@@ -528,6 +573,7 @@ private:
     condvar _cond;
     sched::thread *_alarm_thread;
     sched::thread *_owner_thread = nullptr;
+    pid_t _pid;
     const osv::clock::uptime::time_point _no_alarm {};
     osv::clock::uptime::time_point _due = _no_alarm;
     std::chrono::nanoseconds _interval;
@@ -602,7 +648,7 @@ void itimer::work()
                     } else {
                         _due = _no_alarm;
                     }
-                    kill(getpid(), _signum);
+                    kill(_pid, _signum);
                     if(_owner_thread && !is_sig_ign(signal_actions[_signum - 1])) {
                         _owner_thread->interrupted(true);
                     }
@@ -651,6 +697,7 @@ void itimer::set_value(const struct timeval *tv)
         _started = true;
     }
     _due = now + tv->tv_sec * 1_s + tv->tv_usec * 1_us;
+    _pid = getpid();
     if (!is_signal_handler()) {
         _owner_thread = sched::thread::current();
     }

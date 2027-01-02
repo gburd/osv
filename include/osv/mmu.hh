@@ -438,6 +438,10 @@ address_space *clone_address_space();
 void as_hold(address_space *as);
 void as_release(address_space *as);
 
+// What getpid() and getppid() return in @as.
+struct process_ids { int pid, parent; };
+process_ids &address_space_ids(address_space *as);
+
 // The number of elf::completed_loads() when the current address space was
 // cloned from address space 0, which itself has the largest number there is.
 u64 visible_elf_loads();

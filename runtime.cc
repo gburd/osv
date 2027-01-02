@@ -362,7 +362,21 @@ LFS64(posix_fallocate) __attribute__((nothrow));
 OSV_LIBC_API
 int getpid()
 {
+#if CONF_fork
+    return mmu::address_space_ids(mmu::current_address_space()).pid;
+#else
     return OSV_PID;
+#endif
+}
+
+OSV_LIBC_API
+pid_t getppid()
+{
+#if CONF_fork
+    return mmu::address_space_ids(mmu::current_address_space()).parent;
+#else
+    return OSV_PID;
+#endif
 }
 
 //    WCTDEF(alnum), WCTDEF(alpha), WCTDEF(blank), WCTDEF(cntrl),
