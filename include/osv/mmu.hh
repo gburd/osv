@@ -420,6 +420,19 @@ address_space *current_address_space();
 // The physical address of an address space's top-level page table.
 phys pt_root_phys(address_space *as);
 
+// Make a copy-on-write clone of the current address space.  MAP_SHARED memory
+// and the data of the filesystem drivers stay shared.  The stacks of other
+// threads are copied when the child writes to them, and until then show what
+// those threads write.
+address_space *clone_address_space();
+
+// Free a clone, in which no thread may run any more.
+void destroy_address_space(address_space *as);
+
+// Make the stack of a new thread writable before the thread runs.  A clone that
+// was made before the thread existed can have made it copy-on-write.
+void prepare_stack(void *start, size_t size);
+
 // Flush the entries for [va, va + len) of @as on every CPU that can hold any.
 void flush_tlb_as(address_space *as, uintptr_t va, size_t len);
 

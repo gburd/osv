@@ -201,6 +201,9 @@ void thread::init_stack()
         stack.begin = malloc(stack.size);
         stack.deleter = stack.default_deleter;
     } else {
+#if CONF_fork
+        mmu::prepare_stack(stack.begin, stack.size);
+#endif
         // The thread will run thread_main_c() with preemption disabled
         // for a short while (see 695375f65303e13df1b9de798577ee9a4f8f9892)
         // so page faults are forbidden - so we need the top of the stack

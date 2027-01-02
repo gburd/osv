@@ -32,11 +32,13 @@
 #include <algorithm>
 #include <numeric>
 #include <set>
+#include <vector>
 
 #include <osv/kernel_config_memory_debug.h>
 #include <osv/kernel_config_lazy_stack.h>
 #include <osv/kernel_config_lazy_stack_invariant.h>
 #include <osv/kernel_config_memory_jvm_balloon.h>
+#include <osv/pagecache.hh>
 
 // FIXME: Without this pragma, we get a lot of warnings that I don't know
 // how to explain or fix. For now, let's just ignore them :-(
@@ -142,6 +144,9 @@ rwlock_t vma_list_mutex;
 //   slots 128-511  the kernel's linear map, its heap and devices
 // Only slots 1-127 can differ between address spaces.  The others hold the
 // same entries in all of them.
+constexpr unsigned pml4_app_first = 1;
+constexpr unsigned pml4_app_last = 127;
+
 struct address_space {
     vma_list_type *vmas;
     rwlock_t *vmas_mutex;
@@ -231,6 +236,20 @@ static std::atomic<uint32_t> *cow_count(phys pa)
     auto t = cow_mappers.load(std::memory_order_acquire);
     size_t pfn = pa >> page_size_shift;
     return t && pfn < cow_mappers_size ? &t[pfn] : nullptr;
+}
+
+// Count one more mapping of the frame at @pa.  The caller holds the vma lock for
+// write.
+static void cow_get(phys pa)
+{
+    auto c = cow_count(pa);
+    if (!c->load(std::memory_order_relaxed)) {
+        // Only the caller's address space maps it.
+        c->store(2, std::memory_order_relaxed);
+    } else {
+        auto n = c->fetch_add(1, std::memory_order_relaxed);
+        assert(n != std::numeric_limits<uint32_t>::max());
+    }
 }
 
 // True if only the current address space maps the frame of the copy-on-write
@@ -1600,6 +1619,415 @@ void* map_file(const void* addr, size_t size, unsigned flags, unsigned perm,
     return v;
 }
 
+#if CONF_fork
+// Copy-on-write faults.
+//
+// After a fork, parent and child map the same private page read-only, with
+// pte_cow set.  The first write by either of them gives it a page of its own.
+
+// The last-level page table for @addr in the current address space, and the
+// index in it, or nullptr if there is none or @addr is in a 2 MiB page.  The
+// caller holds the vma lock, which keeps the page tables in place.
+static pt_element<0> *walk_to_leaf(uintptr_t addr, unsigned &i0_out)
+{
+    pt_element<4> *top = current_pt_root();
+    if (top->empty()) return nullptr;
+    auto pml4 = phys_cast<pt_element<3>>(top->next_pt_addr());
+    unsigned i3 = pt_index(reinterpret_cast<void*>(addr), 3);
+    pt_element<3> e3 = pml4[i3];
+    if (e3.empty() || e3.large()) return nullptr;
+    auto pdpt = phys_cast<pt_element<2>>(e3.next_pt_addr());
+    unsigned i2 = pt_index(reinterpret_cast<void*>(addr), 2);
+    pt_element<2> e2 = pdpt[i2];
+    if (e2.empty() || e2.large()) return nullptr;
+    auto pd = phys_cast<pt_element<1>>(e2.next_pt_addr());
+    unsigned i1 = pt_index(reinterpret_cast<void*>(addr), 1);
+    pt_element<1> e1 = pd[i1];
+    if (e1.empty() || e1.large()) return nullptr;
+    auto pt = phys_cast<pt_element<0>>(e1.next_pt_addr());
+    i0_out = pt_index(reinterpret_cast<void*>(addr), 0);
+    return pt;
+}
+
+// Make the copy-on-write page at @addr writable.  If another address space maps
+// its frame, or the frame is a shared object's, copy it.  The caller holds the
+// vma lock for write.
+static void copy_cow_page(uintptr_t addr)
+{
+    unsigned i;
+    auto pt = walk_to_leaf(addr, i);
+    pt_element<0> old = pt[i];
+    pt_element<0> pte = pte_mark_cow(old, false);
+    bool counted = !old.sw_bit(pte_shared);
+    bool copy = !counted || !cow_sole_owner(old);
+    if (copy) {
+        void *page = memory::alloc_page();
+        memcpy(page, phys_to_virt(old.addr()), page_size);
+        pte.set_sw_bit(pte_shared, false);
+        pte.set_addr(virt_to_phys(page), false);
+    }
+    pte.set_writable(true);
+    pt[i] = pte;
+    flush_tlb_as(current_address_space(), addr, page_size);
+    // The others can have dropped the frame meanwhile.
+    if (copy && counted && !cow_put(old)) {
+        memory::free_page(phys_to_virt(old.addr()));
+    }
+}
+
+// Cloning an address space.
+
+// A set of address ranges.  The clone looks up every page that the parent maps,
+// so the ranges are sorted, and the last match is remembered: a large mapping
+// is many pages in a row.
+class range_set {
+public:
+    void add(uintptr_t start, uintptr_t end) {
+        _v.push_back({start, end});
+    }
+    // Call after the last add().
+    void sort() {
+        std::sort(_v.begin(), _v.end());
+        size_t n = 0;
+        for (auto &r : _v) {
+            if (n && r.first <= _v[n - 1].second) {
+                _v[n - 1].second = std::max(_v[n - 1].second, r.second);
+            } else {
+                _v[n++] = r;
+            }
+        }
+        _v.resize(n);
+    }
+    bool contains(uintptr_t va) {
+        if (va < _last.first || va >= _last.second) {
+            auto it = std::upper_bound(_v.begin(), _v.end(), va,
+                [] (uintptr_t a, const range &r) { return a < r.first; });
+            if (it == _v.begin() || va >= (--it)->second) {
+                return false;
+            }
+            _last = *it;
+        }
+        return true;
+    }
+private:
+    using range = std::pair<uintptr_t, uintptr_t>;
+    std::vector<range> _v;
+    range _last{1, 0};
+};
+
+// OSv runs kernel code on the application's stacks with interrupts off, where a
+// page fault is not allowed.  So the stack of a running thread must never be
+// copy-on-write in its own address space.
+struct clone_ranges {
+    range_set shared;
+    // The data of the filesystem drivers.
+    range_set drivers;
+    // The stacks of the parent's other threads.
+    range_set stacks;
+    // The stack of the thread that clones.  The child gets a copy at the same
+    // addresses, for its first thread to run on.
+    range_set own_stack;
+};
+
+// Copy a page table of the parent, with all tables below it.  @va is the first
+// address that it covers.  The caller holds the vma lock for write, and has to
+// flush the TLBs.
+template<int N>
+static void clone_table(pt_element<N> *from, pt_element<N> *to, uintptr_t va,
+                        clone_ranges &ranges, unsigned first = 0,
+                        unsigned end = pte_per_page)
+{
+    for (unsigned i = first; i < end; i++) {
+        if (from[i].empty()) {
+            continue;
+        }
+        if (from[i].large()) {
+            // Each 4 KiB page is copied by itself later.
+            split_large_page(hw_ptep<N>::force(&from[i]));
+            assert(!from[i].large());
+        }
+        void *table = memory::alloc_page();
+        memset(table, 0, page_size);
+        clone_table<N - 1>(phys_cast<pt_element<N - 1>>(from[i].next_pt_addr()),
+                           static_cast<pt_element<N - 1> *>(table),
+                           va + i * page_size_level(N), ranges);
+        to[i] = from[i];
+        to[i].set_addr(virt_to_phys(table), false);
+    }
+}
+
+template<>
+void clone_table<0>(pt_element<0> *from, pt_element<0> *to, uintptr_t va,
+                    clone_ranges &ranges, unsigned first, unsigned end)
+{
+    for (unsigned i = first; i < end; i++, va += page_size) {
+        pt_element<0> pte = from[i];
+        if (pte.empty() || pte.sw_bit(pte_pagecache)) {
+            // The page cache learns of the child's PTE after the walk.
+            to[i] = pte;
+        } else if (ranges.own_stack.contains(va)) {
+            void *page = memory::alloc_page();
+            memcpy(page, phys_to_virt(pte.addr()), page_size);
+            to[i] = pte_mark_cow(pte, false);
+            to[i].set_writable(true);
+            to[i].set_sw_bit(pte_shared, false);
+            to[i].set_addr(virt_to_phys(page), false);
+        } else if (ranges.drivers.contains(va)) {
+            // Never freed, so not counted.
+            pte.set_sw_bit(pte_shared, true);
+            to[i] = pte;
+        } else {
+            if (pte_is_private(pte)) {
+                cow_get(pte.addr());
+            }
+            if (!ranges.shared.contains(va)) {
+                // This includes pages that are read-only now.  If mprotect()
+                // makes one writable later, it must still be copied first.
+                pte = pte_mark_cow(pte, true);
+                if (!ranges.stacks.contains(va)) {
+                    from[i] = pte;
+                }
+            }
+            // The side that changed a page writes it to the file.
+            pte.set_dirty(false);
+            to[i] = pte;
+        }
+    }
+}
+
+// Call @f(address, ptep) for each 4 KiB page that @as maps in @v.
+template<typename F>
+static void for_each_page(address_space *as, const vma &v, F f)
+{
+    auto pml4 = phys_cast<pt_element<3>>(as->top->next_pt_addr());
+    uintptr_t va = v.start();
+    while (va < v.end()) {
+        void *p = reinterpret_cast<void*>(va);
+        auto e3 = pml4[pt_index(p, 3)];
+        auto e2 = e3.empty() ? make_empty_pte<2>()
+            : phys_cast<pt_element<2>>(e3.next_pt_addr())[pt_index(p, 2)];
+        auto e1 = e2.empty() ? make_empty_pte<1>()
+            : phys_cast<pt_element<1>>(e2.next_pt_addr())[pt_index(p, 1)];
+        if (e1.empty() || e1.large()) {
+            auto size = page_size_level(e3.empty() ? 3 : e2.empty() ? 2 : 1);
+            va = align_down(va, size) + size;
+            continue;
+        }
+        auto pte = &phys_cast<pt_element<0>>(e1.next_pt_addr())[pt_index(p, 0)];
+        if (!pte->empty()) {
+            f(va, hw_ptep<0>::force(pte));
+        }
+        va += page_size;
+    }
+}
+
+// Hand the PTEs of @as that map pages of the page cache to @op, which is
+// pagecache::inherit_mappings() or pagecache::release_mappings().
+static void for_pagecache_pages(address_space *as,
+        void (*op)(dev_t, ino_t, const off_t *, hw_ptep<0> *, unsigned))
+{
+    std::vector<off_t> offsets;
+    std::vector<hw_ptep<0>> pteps;
+    for (auto &v : *as->vmas) {
+        auto fv = dynamic_cast<file_vma *>(&v);
+        if (!fv) {
+            continue;
+        }
+        offsets.clear();
+        pteps.clear();
+        for_each_page(as, v, [&] (uintptr_t va, hw_ptep<0> ptep) {
+            if (ptep.read().sw_bit(pte_pagecache)) {
+                offsets.push_back(fv->offset() + (va - v.start()));
+                pteps.push_back(ptep);
+            }
+        });
+        if (!pteps.empty()) {
+            op(fv->file_dev_id(), fv->file_inode(), offsets.data(), pteps.data(),
+               pteps.size());
+        }
+    }
+}
+
+// A MAP_SHARED mapping of a file that the page cache doesn't handle (see
+// vfs_file::mmap()).  Only the PTEs know its pages.
+static file_vma *uncached_shared_file(vma &v)
+{
+    return v.has_flags(mmap_shared) && dynamic_cast<map_file_page_read *>(v.page_ops())
+        ? static_cast<file_vma *>(&v) : nullptr;
+}
+
+// What the first clone needs.
+static void prepare_for_clones()
+{
+    static mutex lock;
+    SCOPE_LOCK(lock);
+    if (cow_mappers.load(std::memory_order_relaxed)) {
+        return;
+    }
+    // A clone copies the kernel's top-level entries.  The ones for memory that
+    // malloc() maps page by page are created on demand, and the clones that
+    // exist by then would not have them, so create them all now.  They stay.
+    auto top = phys_cast<pt_element<3>>(kernel_as.top->next_pt_addr());
+    for (auto va = debug_mem_area_base; va < large_malloc_area_end; va += page_size_level(3)) {
+        auto entry = hw_ptep<3>::force(&top[pt_index(reinterpret_cast<void *>(va), 3)]);
+        if (entry.read().empty()) {
+            allocate_intermediate_level(entry);
+        }
+    }
+    cow_mappers_size = phys_mem_end >> page_size_shift;
+    cow_mappers.store(new std::atomic<uint32_t>[cow_mappers_size](), std::memory_order_release);
+}
+
+address_space *clone_address_space()
+{
+    prepare_for_clones();
+    auto parent = current_address_space();
+    auto from = phys_cast<pt_element<3>>(parent->top->next_pt_addr());
+    void *table = memory::alloc_page();
+    memset(table, 0, page_size);
+    auto to = static_cast<pt_element<3> *>(table);
+    std::copy(from, from + pml4_app_first, to);
+    std::copy(from + pml4_app_last + 1, from + pte_per_page, to + pml4_app_last + 1);
+    auto child = new address_space(virt_to_phys(table));
+
+    PREVENT_STACK_PAGE_FAULT
+    WITH_LOCK(parent->vmas_mutex->for_write()) {
+        clone_ranges ranges;
+        for (auto &v : *parent->vmas) {
+            if (v.start() == v.end()) {
+                continue;   // an edge marker, which the child has already
+            }
+            auto fv = dynamic_cast<file_vma *>(&v);
+            if (uncached_shared_file(v)) {
+                // A page that is first touched after this could not be found
+                // by the other side, so touch all of them now.
+                auto size = align_up(::size(fv->file()), page_size);
+                if (size > fv->offset()) {
+                    populate_vma(&v, v.addr(), std::min(v.size(), size - fv->offset()));
+                }
+            }
+            if (v.has_flags(mmap_driver)) {
+                ranges.drivers.add(v.start(), v.end());
+            } else if (v.has_flags(mmap_shared)) {
+                ranges.shared.add(v.start(), v.end());
+            } else if (v.has_flags(mmap_stack)) {
+                ranges.stacks.add(v.start(), v.end());
+            }
+            addr_range r(v.start(), v.end());
+            vma *copy = fv ? fv->file()->mmap(r, v.flags(), v.perm(), fv->offset()).release()
+                           : static_cast<vma *>(new anon_vma(r, v.perm(), v.flags()));
+            child->vmas->insert(*copy);
+            child->ranges->insert(vma_range(copy));
+        }
+        sched::with_all_threads([&] (sched::thread &t) {
+            // Another address space can have other memory at these addresses.
+            auto stack = t.get_running_stack_info();
+            if (stack.begin && t.address_space() == parent) {
+                auto start = reinterpret_cast<uintptr_t>(stack.begin);
+                (&t == sched::thread::current() ? ranges.own_stack : ranges.stacks)
+                    .add(start, start + stack.size);
+            }
+        });
+        ranges.shared.sort();
+        ranges.drivers.sort();
+        ranges.stacks.sort();
+        clone_table<3>(from, to, 0, ranges, pml4_app_first, pml4_app_last + 1);
+        // Before another thread can take the lock, resolve a write fault, and
+        // give the parent a new frame, no CPU may write the old one any more.  A
+        // CPU that flushes later runs its idle thread, which doesn't write here,
+        // and an interrupt there must not either.
+        flush_tlb_all();
+    }
+    for_pagecache_pages(child, pagecache::inherit_mappings);
+    return child;
+}
+
+// Free a page table, with all tables below it and the frames that no other
+// address space maps.
+template<int N>
+static void free_table(pt_element<N> *table, unsigned first = 0,
+                       unsigned end = pte_per_page)
+{
+    for (unsigned i = first; i < end; i++) {
+        auto e = table[i];
+        if (e.empty()) {
+            continue;
+        }
+        if (!e.large()) {
+            free_table<N - 1>(phys_cast<pt_element<N - 1>>(e.next_pt_addr()));
+        } else if (!e.sw_bit(pte_shared)) {
+            // The clone split those of the parent, so this one is not shared.
+            memory::free_huge_page(phys_to_virt(e.addr()), page_size_level(N));
+        }
+    }
+    memory::free_page(table);
+}
+
+template<>
+void free_table<0>(pt_element<0> *table, unsigned first, unsigned end)
+{
+    for (unsigned i = first; i < end; i++) {
+        auto e = table[i];
+        if (!e.empty() && pte_is_private(e) && !cow_put(e)) {
+            memory::free_page(phys_to_virt(e.addr()));
+        }
+    }
+    memory::free_page(table);
+}
+
+// What munmap() does for a mapping without the page cache: write the pages that
+// this address space changed to the file.
+static void write_back(address_space *as, file_vma &v)
+{
+    auto file = v.file();
+    off_t size = ::size(file);
+    for_each_page(as, v, [&] (uintptr_t va, hw_ptep<0> ptep) {
+        auto pte = ptep.read();
+        off_t offset = v.offset() + (va - v.start());
+        if (pte.dirty() && offset < size) {
+            size_t len = std::min<off_t>(page_size, size - offset);
+            iovec iov{phys_to_virt(pte.addr()), len};
+            uio data{&iov, 1, offset, ssize_t(len), UIO_WRITE};
+            file->write(&data, FOF_OFFSET);
+        }
+    });
+}
+
+void destroy_address_space(address_space *as)
+{
+    for_pagecache_pages(as, pagecache::release_mappings);
+    for (auto &v : *as->vmas) {
+        if (auto fv = uncached_shared_file(v)) {
+            write_back(as, *fv);
+        }
+    }
+    free_table<3>(phys_cast<pt_element<3>>(as->top->next_pt_addr()),
+                  pml4_app_first, pml4_app_last + 1);
+    as->vmas->clear_and_dispose([] (vma *v) { delete v; });
+    delete as;
+}
+
+// A thread is about to run on [start, start + size), memory that an earlier
+// clone can have made copy-on-write.
+void prepare_stack(void *start, size_t size)
+{
+    if (!cow_mappers.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto va = align_down(reinterpret_cast<uintptr_t>(start), page_size);
+    auto end = reinterpret_cast<uintptr_t>(start) + size;
+    PREVENT_STACK_PAGE_FAULT
+    SCOPE_LOCK(cur_vma_list_mutex().for_write());
+    for (; va < end; va += page_size) {
+        unsigned i;
+        auto pt = walk_to_leaf(va, i);
+        if (pt && !pt[i].empty() && pte_is_cow(pt[i]) && !pt[i].sw_bit(pte_pagecache)) {
+            copy_cow_page(va);
+        }
+    }
+}
+#endif
+
 // Is the whole [start, end) range free of any vma?  Caller must hold
 // vma_list_mutex for read or write.
 static bool range_is_free(uintptr_t start, uintptr_t end)
@@ -1868,35 +2296,6 @@ static void vm_sigbus(uintptr_t addr, exception_frame* ef)
 }
 
 #if CONF_fork
-// Copy-on-write faults.
-//
-// After a fork, parent and child map the same private page read-only, with
-// pte_cow set.  The first write by either of them gives it a page of its own.
-
-// The last-level page table for @addr in the current address space, and the
-// index in it, or nullptr if there is none or @addr is in a 2 MiB page.  The
-// caller holds the vma lock, which keeps the page tables in place.
-static pt_element<0> *walk_to_leaf(uintptr_t addr, unsigned &i0_out)
-{
-    pt_element<4> *top = current_pt_root();
-    if (top->empty()) return nullptr;
-    auto pml4 = phys_cast<pt_element<3>>(top->next_pt_addr());
-    unsigned i3 = pt_index(reinterpret_cast<void*>(addr), 3);
-    pt_element<3> e3 = pml4[i3];
-    if (e3.empty() || e3.large()) return nullptr;
-    auto pdpt = phys_cast<pt_element<2>>(e3.next_pt_addr());
-    unsigned i2 = pt_index(reinterpret_cast<void*>(addr), 2);
-    pt_element<2> e2 = pdpt[i2];
-    if (e2.empty() || e2.large()) return nullptr;
-    auto pd = phys_cast<pt_element<1>>(e2.next_pt_addr());
-    unsigned i1 = pt_index(reinterpret_cast<void*>(addr), 1);
-    pt_element<1> e1 = pd[i1];
-    if (e1.empty() || e1.large()) return nullptr;
-    auto pt = phys_cast<pt_element<0>>(e1.next_pt_addr());
-    i0_out = pt_index(reinterpret_cast<void*>(addr), 0);
-    return pt;
-}
-
 // Is this fault a write to a copy-on-write page, which the mapping allows?
 // @v is the mapping of @addr.  A page outside every mapping, which only kernel
 // code writes, is copied too.  A page of the page cache is not for us: the
@@ -1910,32 +2309,6 @@ static bool is_cow_write_fault(vma_list_type::iterator v, uintptr_t addr, except
     unsigned i;
     auto pt = walk_to_leaf(addr, i);
     return pt && !pt[i].empty() && pte_is_cow(pt[i]) && !pt[i].sw_bit(pte_pagecache);
-}
-
-// Make the copy-on-write page at @addr writable.  If another address space maps
-// its frame, or the frame is a shared object's, copy it.  The caller holds the
-// vma lock for write.
-static void copy_cow_page(uintptr_t addr)
-{
-    unsigned i;
-    auto pt = walk_to_leaf(addr, i);
-    pt_element<0> old = pt[i];
-    pt_element<0> pte = pte_mark_cow(old, false);
-    bool counted = !old.sw_bit(pte_shared);
-    bool copy = !counted || !cow_sole_owner(old);
-    if (copy) {
-        void *page = memory::alloc_page();
-        memcpy(page, phys_to_virt(old.addr()), page_size);
-        pte.set_sw_bit(pte_shared, false);
-        pte.set_addr(virt_to_phys(page), false);
-    }
-    pte.set_writable(true);
-    pt[i] = pte;
-    flush_tlb_as(current_address_space(), addr, page_size);
-    // The others can have dropped the frame meanwhile.
-    if (copy && counted && !cow_put(old)) {
-        memory::free_page(phys_to_virt(old.addr()));
-    }
 }
 
 static void handle_cow_write_fault(uintptr_t addr, exception_frame *ef)
