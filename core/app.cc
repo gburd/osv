@@ -22,6 +22,7 @@
 #include <osv/wait_record.hh>
 #include "libc/pthread.hh"
 #include <osv/kernel_config_core_namespaces.h>
+#include <osv/kernel_config_fork.h>
 
 using namespace boost::range;
 
@@ -36,11 +37,19 @@ extern "C" OSV_LIBC_API
 void __libc_start_main(int (*main)(int, char**), int, char**,
     void(*)(), void(*)(), void(*)(), void*)
 {
+#if CONF_fork
+    // Don't hold a reference: if main() calls exit() in a fork child, only the
+    // thread ends, and the reference would stay.
+    auto app = osv::application::get_current().get();
+#else
     auto app = osv::application::get_current();
+#endif
     assert(app->_entry_point);
     app->_main = main;
     app->run_main();
+#if !CONF_fork
     app.reset();
+#endif
     pthread_exit(nullptr);
 }
 

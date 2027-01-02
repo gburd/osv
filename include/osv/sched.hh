@@ -646,6 +646,11 @@ public:
         return _fork_stack.begin ? _fork_stack : get_stack_info();
     }
     void set_running_stack_info(stack_info si) { _fork_stack = si; }
+    // The pid of the fork child that this thread belongs to, or 0.  Threads that an
+    // application makes belong to the same one as their maker, and so do those
+    // of a program that the child runs with execve().
+    pid_t fork_child() const { return _fork_child; }
+    void set_fork_child(pid_t pid) { _fork_child = pid; }
 #endif
     cpu* tcpu() const __attribute__((no_instrument_function));
     status get_status() const;
@@ -893,6 +898,7 @@ private:
     std::shared_ptr<osv::application_runtime> _app_runtime;
 #if CONF_fork
     stack_info _fork_stack;   // see get_running_stack_info()
+    pid_t _fork_child;
 #endif
 public:
     void destroy();

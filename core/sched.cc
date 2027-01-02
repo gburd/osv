@@ -1297,6 +1297,9 @@ thread::thread(std::function<void ()> func, attr attr, bool main, bool app)
 {
     trace_thread_create(this);
 
+#if CONF_fork
+    _fork_child = s_current && app ? s_current->_fork_child : 0;
+#endif
     if (!main && sched::s_current) {
         auto app = application::get_current().get();
         if (override_current_app) {

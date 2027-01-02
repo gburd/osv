@@ -9,8 +9,9 @@
  * parent can verify the exit code was reaped.
  */
 #include <cstdio>
+#include <cstdlib>
 int main() {
     printf("payload-exit7: running, will exit(7)\n");
     fflush(stdout);
-    return 7;
+    exit(7);
 }

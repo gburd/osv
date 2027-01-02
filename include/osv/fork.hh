@@ -50,9 +50,10 @@ void child_exited(pid_t child_pid, int status);
 // the caller has no matching children.
 pid_t wait_child(pid_t pid, int *status, int options);
 
-// If the current thread is a fork() child (or an exec'd child app), record its
-// exit @status for the parent's waitpid(), notify the parent (SIGCHLD), and
-// return true so exit() ends only this thread instead of shutting down OSv.
+// If the current thread belongs to a fork() child, or to a program that the child
+// runs with execve(), record the exit @status for the parent's waitpid(), notify
+// the parent (SIGCHLD), and return true so exit() ends only this thread instead
+// of shutting down OSv.
 // Returns false for the top-level application (exit() shuts down as before).
 bool exit_current_child(int status);
 

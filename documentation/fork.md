@@ -50,7 +50,13 @@ fork() to those who require it.
 
 - **`_exit()` / `exit()` in a child** ends only that child "process" (thread /
   app) and records its status for the parent, rather than shutting down the
-  whole unikernel (which is what a top-level `exit()` still does).
+  whole unikernel (which is what a top-level `exit()` still does). So does
+  `exit()` in another thread of the child, or in any thread of a program that the
+  child runs with `execve()`. It ends only the thread that calls it, though. The
+  other threads run on, and the program stays loaded until they have ended, and
+  have been joined if they aren't detached. If that never happens, OSv doesn't
+  power off when the top-level program returns from `main()`, only when it calls
+  `exit()`.
 
 ## What does NOT work (and why)
 
@@ -106,7 +112,9 @@ fork() to those who require it.
   the system, its own siblings included, and a child that has no children of
   its own waits for itself instead of failing with `ECHILD`.
   `kill(child_pid, sig)` fails with `ESRCH`, so a parent cannot signal or
-  terminate a child.
+  terminate a child. A handler for a signal that a child sends, to itself or
+  with `kill(getppid(), sig)`, belongs to the child: if it calls `exit()`, the
+  child ends, and its parent goes on.
 
 - **`clone()` with namespace-unshare flags** (`CLONE_NEWNS`, `CLONE_NEWPID`,
   etc.) returns `ENOSYS` - there are no namespaces to unshare.

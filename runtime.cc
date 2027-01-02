@@ -469,7 +469,7 @@ void exit(int status)
 #if CONF_fork
     // On OSv exit() historically shuts down the whole unikernel.  But a fork()
     // child (or an exec'd child app) is a "process" that must exit on its own
-    // without taking the machine down.  If the current thread is a registered
+    // without taking the machine down.  If the current thread belongs to a
     // fork child, record its status for the parent's waitpid() and end just
     // this thread; only the top-level application's exit() shuts OSv down.
     if (osv::fork::exit_current_child(status)) {

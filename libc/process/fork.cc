@@ -38,6 +38,7 @@ namespace {
 
 struct child_state {
     pid_t parent_pid;
+    pid_t parent_child;          // the parent's thread::fork_child()
     bool exited = false;
     int status = 0;              // encoded: (exit_code & 0xff) << 8, or signal
 };
@@ -47,11 +48,6 @@ condvar g_cv;
 // child pid -> state
 std::unordered_map<pid_t, std::shared_ptr<child_state>> g_children;
 
-pid_t current_pid()
-{
-    return sched::thread::current()->id();
-}
-
 } // anonymous namespace
 
 void register_child(pid_t child_pid, pid_t parent_pid)
@@ -59,6 +55,7 @@ void register_child(pid_t child_pid, pid_t parent_pid)
     SCOPE_LOCK(g_lock);
     auto st = std::make_shared<child_state>();
     st->parent_pid = parent_pid;
+    st->parent_child = sched::thread::current()->fork_child();
     g_children[child_pid] = st;
 }
 
@@ -86,15 +83,28 @@ void child_exited(pid_t child_pid, int status)
 
 bool exit_current_child(int status)
 {
-    pid_t me = current_pid();
-    {
-        SCOPE_LOCK(g_lock);
-        if (g_children.find(me) == g_children.end()) {
-            return false;   // top-level app: exit() shuts OSv down as usual
-        }
+    auto us = sched::thread::current();
+    pid_t child = us->fork_child();
+    if (!child) {
+        return false;   // top-level app: exit() shuts OSv down as usual
     }
+    // child_exited() runs the parent's SIGCHLD handler in a new thread, which takes
+    // its application and its fork child from this one.  They have to be the
+    // parent's, also if this is a program that the child runs.
+    auto app = us->app_runtime();
+    WITH_LOCK(g_lock) {
+        auto it = g_children.find(child);
+        us->set_fork_child(it != g_children.end() ? it->second->parent_child : 0);
+    }
+    sched::with_thread_by_id(child, [us] (sched::thread *t) {
+        if (t) {
+            us->set_app_runtime(t->app_runtime());
+        }
+    });
     // Encode like Linux wait status for a normal exit: WEXITSTATUS in bits 8-15.
-    child_exited(me, (status & 0xff) << 8);
+    child_exited(child, (status & 0xff) << 8);
+    us->set_fork_child(child);
+    us->set_app_runtime(app);
     return true;
 }
 
@@ -188,6 +198,7 @@ pid_t fork(void)
 
     // Register the child BEFORE starting it so a fast child->exit cannot race
     // ahead of the parent's bookkeeping.
+    child->set_fork_child(cpid);
     fork::register_child(cpid, parent);
 
     // Single cleanup, run by the thread reaper once the (detached) child has

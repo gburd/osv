@@ -58,6 +58,12 @@ $(out)/tests/tst-getopt-pie.o: $(src)/tests/tst-getopt.cc
 $(out)/tests/tst-getopt-pie.so: $(out)/tests/tst-getopt-pie.o
 	$(call quiet, $(CXX) $(CXXFLAGS) $(LDFLAGS) -fpie -o $@ $< $(LIBS), LD tests/tst-getopt-pie.so)
 
+# A PIE, as most programs are: its thread-local variables are at fixed offsets.
+$(out)/tests/tst-execve.o: CXXFLAGS:=$(subst -fPIC,-fpie,$(CXXFLAGS))
+$(out)/tests/tst-execve.so: $(src)/tests/tst-execve.cc $(out)/tests/tst-execve.o
+	$(makedir)
+	$(call quiet, $(CXX) $(CXXFLAGS) $(LDFLAGS) -pie -o $@ $(out)/tests/tst-execve.o $(LIBS), LD tests/tst-execve.so)
+
 $(out)/tests/tst-non-pie.so: CXXFLAGS:=$(subst -fPIC,-no-pie,$(CXXFLAGS))
 $(out)/tests/tst-non-pie.so: $(src)/tests/tst-non-pie.cc
 	$(call quiet, $(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(LIBS), LD tests/tst-non-pie.so)
