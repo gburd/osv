@@ -1947,8 +1947,9 @@ address_space *clone_address_space()
         clone_table<3>(from, to, 0, ranges, pml4_app_first, pml4_app_last + 1);
         // Before another thread can take the lock, resolve a write fault, and
         // give the parent a new frame, no CPU may write the old one any more.  A
-        // CPU that flushes later runs its idle thread, which doesn't write here,
-        // and an interrupt there must not either.
+        // CPU that flushes later runs its idle thread, which doesn't write here.
+        // Nor does an interrupt there, but only because the timers of threads
+        // that don't run are off the CPU's list (see cpu::park_timers()).
         flush_tlb_all();
     }
     for_pagecache_pages(child, pagecache::inherit_mappings);

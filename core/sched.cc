@@ -427,7 +427,15 @@ void cpu::reschedule_from_interrupt(bool called_from_yield,
     return switch_data;
 }
 #else
+#if CONF_fork
+    if (p->is_app()) {
+        park_timers(*p);
+    }
+#endif
     n->switch_to();
+#if CONF_fork
+    cpu::current()->unpark_timers(*thread::current());
+#endif
 #endif
 
     // Note: after the call to n->switch_to(), we should no longer use any of
@@ -632,6 +640,10 @@ void cpu::handle_incoming_wakeups()
                     // perform renormalizations which we missed while sleeping.
                     t._runtime.update_after_sleep();
                     enqueue(t);
+#if CONF_fork
+                    // Parked timers wait for the thread's address space.
+                    if (!t._timers_parked)
+#endif
                     t.resume_timers();
                 }
             }
@@ -718,6 +730,9 @@ void thread::pin(cpu *target_cpu)
                     t._detached_state->st.compare_exchange_strong(expected, status::waking)) {
                     trace_sched_migrate(&t, target_cpu->id);
                     t.stat_migrations.incr();
+#if CONF_fork
+                    cpu::current()->unlink_parked(t);
+#endif
                     t.suspend_timers();
                     t._runtime.export_runtime();
                     t._detached_state->_cpu = target_cpu;
@@ -828,6 +843,9 @@ void thread::pin(thread *t, cpu *target_cpu)
             case status::waking:
                 trace_sched_migrate(t, target_cpu->id);
                 t->stat_migrations.incr();
+#if CONF_fork
+                cpu::current()->unlink_parked(*t);
+#endif
                 t->suspend_timers();
                 t->_runtime.export_runtime();
                 t->_detached_state->_cpu = target_cpu;
@@ -844,6 +862,9 @@ void thread::pin(thread *t, cpu *target_cpu)
                 current_cpu->runqueue.erase(current_cpu->runqueue.iterator_to(*t));
                 trace_sched_migrate(t, target_cpu->id);
                 t->stat_migrations.incr();
+#if CONF_fork
+                cpu::current()->unlink_parked(*t);
+#endif
                 t->suspend_timers();
                 t->_runtime.export_runtime();
                 t->_detached_state->_cpu = target_cpu;
@@ -944,6 +965,9 @@ void cpu::load_balance()
             // we won't race with wake(), since we're not thread::waiting
             assert(mig._detached_state->st.load() == thread::status::queued);
             mig._detached_state->st.store(thread::status::waking);
+#if CONF_fork
+            unlink_parked(mig);
+#endif
             mig.suspend_timers();
             mig._detached_state->_cpu = min;
             // Convert the CPU-local runtime measure to a globally meaningful
@@ -1030,7 +1054,15 @@ void cpu::donate_to_puller()
     // Take the last migratable thread in the runqueue, as load_balance()
     // does.
     auto i = std::find_if(runqueue.rbegin(), runqueue.rend(),
-            [](thread& t) { return t._migration_lock_counter == 0; });
+            [](thread& t) {
+#if CONF_fork
+                // Leave threads with parked timers to the load balancer.
+                if (t._timers_parked) {
+                    return false;
+                }
+#endif
+                return t._migration_lock_counter == 0;
+            });
     if (i == runqueue.rend()) {
         return;
     }
@@ -1788,6 +1820,71 @@ void timer_base::client::resume_timers()
     cpu::current()->timers.resume(_active_timers);
 }
 
+#if CONF_fork
+osv::clock::uptime::time_point timer_base::client::earliest_active_deadline() const
+{
+    auto best = osv::clock::uptime::time_point::max();
+    for (auto& t : _active_timers) {
+        best = std::min(best, t._time);
+    }
+    return best;
+}
+
+void cpu::park_timers(thread& t)
+{
+    if (t.timers_suspended() || !t.has_active_timers()) {
+        return;
+    }
+    t._parked_deadline = t.earliest_active_deadline();
+    t.suspend_timers();
+    t._timers_parked = true;
+    parked_threads.push_back(t);
+    rearm_park_timer();
+}
+
+void cpu::unpark_timers(thread& t)
+{
+    if (t._timers_parked) {
+        unlink_parked(t);
+        t._timers_parked = false;
+        t.resume_timers();
+    }
+}
+
+void cpu::unlink_parked(thread& t)
+{
+    if (t._parked_link.is_linked()) {
+        parked_threads.erase(parked_threads.iterator_to(t));
+        rearm_park_timer();
+    }
+}
+
+void cpu::rearm_park_timer()
+{
+    auto best = osv::clock::uptime::time_point::max();
+    for (auto& t : parked_threads) {
+        best = std::min(best, t._parked_deadline);
+    }
+    park_wakeup_timer.cancel();
+    if (best != osv::clock::uptime::time_point::max()) {
+        park_wakeup_timer.set_with_irq_disabled(best);
+    }
+}
+
+void cpu::park_client::timer_fired()
+{
+    // The thread's own timer expires when it runs.
+    auto now = osv::clock::uptime::now();
+    for (auto& t : _cpu->parked_threads) {
+        if (t._parked_deadline <= now) {
+            t._parked_deadline = osv::clock::uptime::time_point::max();
+            t.wake_with_irq_disabled();
+        }
+    }
+    _cpu->rearm_park_timer();
+}
+#endif
+
 void thread::join()
 {
     auto& st = _detached_state->st;
@@ -1904,13 +2001,21 @@ void timer_list::fired()
 {
     auto now = osv::clock::uptime::now();
  again:
+#if CONF_fork
+    // cpu::park_client::timer_fired() arms a timer, whose time can have passed
+    // already.  Keep rearm() from setting the clock to a time in the past,
+    // which would call us again from in here.  We set the clock below.
+    _last = osv::clock::uptime::time_point::min();
+#else
     _last = osv::clock::uptime::time_point::max();
+#endif
     _list.expire(now);
     timer_base* timer;
     while ((timer = _list.pop_expired())) {
         assert(timer->_state == timer_base::state::armed);
         timer->expire();
     }
+    _last = osv::clock::uptime::time_point::max();
     if (!_list.empty()) {
         // We could have simply called rearm() here, but this would lead to
         // recursion if the next timer has already expired in the time that

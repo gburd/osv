@@ -249,6 +249,12 @@ public:
         virtual void timer_fired() = 0;
         void suspend_timers();
         void resume_timers();
+#if CONF_fork
+        bool has_active_timers() const { return !_active_timers.empty(); }
+        bool timers_suspended() const { return _timers_need_reload; }
+        // The client's address space must be loaded, as for the two above.
+        osv::clock::uptime::time_point earliest_active_deadline() const;
+#endif
     private:
         bool _timers_need_reload = false;
         client_list_t _active_timers;
@@ -897,6 +903,10 @@ private:
     std::shared_ptr<osv::application_runtime> _app_runtime;
 #if CONF_fork
     mmu::address_space *_current_as;
+    // See cpu::park_timers().
+    osv::clock::uptime::time_point _parked_deadline;
+    bi::list_member_hook<> _parked_link;
+    bool _timers_parked = false;
     stack_info _fork_stack;   // see get_running_stack_info()
 #endif
 public:
@@ -1102,6 +1112,30 @@ struct cpu : private timer_base::client {
     // try_pull_from_busiest()); cleared by donate_to_puller() on this CPU.
     // One slot, so at most one request is outstanding per CPU.
     std::atomic<cpu*> pull_donate_to = { nullptr };
+#endif
+#if CONF_fork
+    // An application's thread arms timers on its own stack (each sleep with a
+    // timeout does).  The timer interrupt walks this CPU's list of timers in
+    // whatever address space is loaded, where the addresses of that stack can
+    // have other memory.  So these timers are on the list only while their
+    // thread runs: they are parked when it is switched out.  Until it is
+    // switched in again, a timer of the CPU wakes it at its first deadline.
+    //
+    // All of these run on this CPU with interrupts off.
+    void park_timers(thread& t);
+    void unpark_timers(thread& t);
+    // Call before moving a thread to another CPU.
+    void unlink_parked(thread& t);
+    void rearm_park_timer();
+    struct park_client : timer_base::client {
+        explicit park_client(cpu *c) : _cpu(c) {}
+        virtual void timer_fired() override;
+        cpu *_cpu;
+    } park_timer_client{this};
+    timer_base park_wakeup_timer{park_timer_client};
+    bi::list<thread,
+             bi::member_hook<thread, bi::list_member_hook<>, &thread::_parked_link>
+            > parked_threads;
 #endif
     static cpu* current();
     void init_on_cpu();
