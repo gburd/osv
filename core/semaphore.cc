@@ -6,6 +6,7 @@
  */
 
 #include <osv/semaphore.hh>
+#include <osv/wait_record.hh>
 
 semaphore::semaphore(unsigned val)
     : _val(val)
@@ -29,7 +30,8 @@ void semaphore::post_unlocked(unsigned units)
 
 bool semaphore::wait(unsigned units, sched::timer* tmr)
 {
-    wait_record wr;
+    waiter_slot<wait_record> slot;
+    wait_record &wr = slot.get();
     wr.owner = nullptr;
 
     std::lock_guard<mutex> guard(_mtx);

@@ -8,6 +8,7 @@
 #include <boost/intrusive/list.hpp>
 #include <errno.h>
 #include <osv/sched.hh>
+#include <osv/wait_record.hh>
 #include "osv/trace.hh"
 #include <osv/export.h>
 
@@ -24,9 +25,9 @@ TRACEPOINT(trace_synch_wakeup_waking, "chan=%p thread=%p", void *, void *);
 TRACEPOINT(trace_synch_wakeup_one, "chan=%p", void *);
 TRACEPOINT(trace_synch_wakeup_one_waking, "chan=%p thread=%p", void *, void *);
 
-// A sleeper waits on its own stack frame: msleep() links it into the bucket
-// its channel hashes to and unlinks it before returning, so nothing is
-// allocated per sleep and no per-channel state outlives its last sleeper.
+// msleep() links a sleeper into the bucket its channel hashes to and unlinks it
+// before returning.  It is in a waiter_slot, so nothing is allocated per sleep
+// and no per-channel state outlives its last sleeper.
 struct synch_thread {
     sched::thread* _thread;
     void* _chan;
@@ -90,7 +91,8 @@ int synch_port::_msleep(void *chan, struct mtx *mtx,
     mutex_t *wait_lock = nullptr;
 
     // Init the wait
-    synch_thread wait;
+    waiter_slot<synch_thread> slot;
+    synch_thread &wait = slot.get();
     wait._thread = sched::thread::current();
     wait._chan = chan;
     wait._awake.store(false, std::memory_order_release);
@@ -145,7 +147,7 @@ int synch_port::_msleep(void *chan, struct mtx *mtx,
             // A waker may have taken us off the list and set _awake after the
             // check above; under the bucket lock the two cannot cross, so
             // decide again there.  Only a waiter still linked has not been
-            // woken, and it must leave the list before its frame goes away.
+            // woken, and it must leave the list before its slot is reused.
             mutex_lock(&b->lock);
             bool woken = !wait._hook.is_linked();
             if (!woken) {
@@ -162,8 +164,8 @@ int synch_port::_msleep(void *chan, struct mtx *mtx,
         return interrupted ? (EINTR) : (EWOULDBLOCK);
     }
 
-    // Woken: the waker unlinked this frame and its last access to it was the
-    // store to _awake we just saw, so the frame may go away now.
+    // Woken: the waker unlinked this sleeper and its last access to it was the
+    // store to _awake we just saw, so the slot may be reused now.
     return (0);
 }
 

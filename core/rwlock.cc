@@ -9,6 +9,7 @@
 #include <mutex>
 #include <osv/sched.hh>
 #include <osv/rwlock.h>
+#include <osv/wait_record.hh>
 #include <osv/export.h>
 
 using namespace sched;
@@ -130,7 +131,8 @@ void rwlock::rlock()
     //We have failed to acquire the lock for reading and bumped the pending readers count
     //Let us wait until wunlock() or downgrade() wakes us and bumps the _readers
     //by (READER_LOCK_INC - 1) on our behalf
-    lockfree::linked_item<thread*> read_waiter(thread::current());
+    waiter_slot<lockfree::linked_item<thread*>> slot(thread::current());
+    auto &read_waiter = slot.get();
     _read_waiters.push(&read_waiter);
     std::atomic<thread*> *value = reinterpret_cast<std::atomic<thread*>*>(&read_waiter.value);
     thread::wait_until( [value] {
