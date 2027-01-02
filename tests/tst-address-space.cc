@@ -19,16 +19,28 @@ int main()
 }
 #else
 
+#include <bsd/porting/netport.h>
+#include <bsd/porting/synch.h>
+#include <osv/clock.hh>
+#include <osv/condvar.h>
+#include <osv/mempool.hh>
 #include <osv/mmu.hh>
+#include <osv/rcu.hh>
+#include <osv/rwlock.h>
 #include <osv/sched.hh>
+#include <osv/semaphore.hh>
+#include <osv/waitqueue.hh>
 #include <atomic>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <functional>
+#include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
+#include <vector>
 
 static const size_t PG = 4096, MB = 1 << 20;
 static int failures;
@@ -264,6 +276,198 @@ static void test_library(result &r)
     dlclose(h);
 }
 
+// Waiting in one address space and waking from another.  The waiter's stack is
+// not mapped in the other one, or has other memory there, so a waker that finds
+// anything of it on that stack fails at once.
+
+// Run @f on a thread whose stack only the current address space has.
+static void on_own_stack(std::function<void ()> f)
+{
+    pthread_t t;
+    pthread_create(&t, nullptr, [] (void *p) -> void * {
+        (*static_cast<std::function<void ()> *>(p))();
+        return nullptr;
+    }, &f);
+    pthread_join(t, nullptr);
+}
+
+static void pause_ms(int ms)
+{
+    auto end = osv::clock::uptime::now() + std::chrono::milliseconds(ms);
+    while (osv::clock::uptime::now() < end) {
+        sched::thread::yield();
+    }
+}
+
+// With a second argument, run only the waits it names.
+static const char *only;
+
+static void test_wait(const char *what, std::function<void ()> wait, std::function<void ()> wake)
+{
+    if (only && !strstr(what, only)) {
+        return;
+    }
+    auto t = start_clone([wait] { on_own_stack(wait); });
+    pause_ms(50);
+    wake();
+    finish(t);
+    t = start_clone([wake] { pause_ms(50); wake(); });
+    wait();
+    finish(t);
+    printf("PASS: %s\n", what);
+}
+
+static void test_waits()
+{
+    struct objects {
+        mutex lock, lock2;
+        rwlock rw;
+        semaphore sem{0};
+        waitqueue queue;
+        condvar cond;
+        struct mtx bsd_mtx;
+        int channel;
+        std::atomic<int> go{0};
+    };
+    auto &o = *new objects;
+    mtx_init(&o.bsd_mtx, "test", nullptr, 0);
+
+    // The waker holds the lock before the waiter starts.
+    using op = std::function<void ()>;
+    auto contend = [&o] (const char *what, op lock, op unlock, op lock_first, op unlock_first) {
+        if (only && !strstr(what, only)) {
+            return;
+        }
+        lock_first();
+        auto t = start_clone([lock, unlock] {
+            on_own_stack([lock, unlock] { lock(); unlock(); });
+        });
+        pause_ms(50);
+        unlock_first();
+        finish(t);
+        o.go = 0;
+        t = start_clone([&o, lock_first, unlock_first] {
+            lock_first();
+            o.go = 1;
+            pause_ms(50);
+            unlock_first();
+        });
+        while (!o.go) {
+            sched::thread::yield();
+        }
+        lock();
+        unlock();
+        finish(t);
+        printf("PASS: %s\n", what);
+    };
+    op lock = [&o] { o.lock.lock(); }, unlock = [&o] { o.lock.unlock(); };
+    contend("mutex", lock, unlock, lock, unlock);
+    op rlock = [&o] { o.rw.rlock(); }, runlock = [&o] { o.rw.runlock(); };
+    op wlock = [&o] { o.rw.wlock(); }, wunlock = [&o] { o.rw.wunlock(); };
+    contend("rwlock-reader", rlock, runlock, wlock, wunlock);
+    contend("rwlock-writer", wlock, wunlock, rlock, runlock);
+
+    test_wait("semaphore", [&o] { o.sem.wait(); }, [&o] { o.sem.post(); });
+    test_wait("condvar", [&o] { WITH_LOCK(o.lock) { o.cond.wait(o.lock); } },
+              [&o] { WITH_LOCK(o.lock) { o.cond.wake_all(); } });
+    test_wait("waitqueue", [&o] { WITH_LOCK(o.lock2) { o.queue.wait(o.lock2); } },
+              [&o] { WITH_LOCK(o.lock2) { o.queue.wake_all(o.lock2); } });
+    test_wait("msleep", [&o] {
+                  mtx_lock(&o.bsd_mtx);
+                  msleep(&o.channel, &o.bsd_mtx, 0, "test", 0);
+                  mtx_unlock(&o.bsd_mtx);
+              },
+              [&o] { mtx_lock(&o.bsd_mtx); wakeup(&o.channel); mtx_unlock(&o.bsd_mtx); });
+}
+
+// Timers on the stacks of threads that sleep, while every CPU takes timer
+// interrupts in another address space.
+static void test_timers()
+{
+    auto sleeps = [] {
+        for (int i = 0; i < 200; i++) {
+            usleep(i % 7 * 100);
+        }
+    };
+    std::vector<sched::thread *> clones;
+    for (int i = 0; i < 4; i++) {
+        clones.push_back(start_clone([sleeps] {
+            on_own_stack(sleeps);
+            pause_ms(50);
+        }));
+    }
+    sleeps();
+    for (auto t : clones) {
+        finish(t);
+    }
+    printf("PASS: timers\n");
+}
+
+// rcu_defer() waits when its queue is full, and the RCU thread of the CPU, in
+// address space 0, wakes it.
+static void test_rcu_defer()
+{
+    auto n = new std::atomic<int>(0);
+    const int calls = 200000;
+    finish(start_clone([n] {
+        on_own_stack([n] {
+            for (int i = 0; i < calls; i++) {
+                osv::rcu_defer([] (std::atomic<int> *n) { ++*n; }, n);
+            }
+            osv::rcu_synchronize();
+        });
+        osv::rcu_flush();
+    }));
+    expect(*n == calls, "rcu_defer() with a full queue");
+}
+
+// A thread that waits for memory, which the reclaimer's thread, in address
+// space 0, wakes once this shrinker has given some back.
+static void test_reclaimer()
+{
+    class test_shrinker : public memory::shrinker {
+    public:
+        test_shrinker() : shrinker("test") {
+            for (auto &b : blocks) {
+                b = malloc(MB);
+            }
+        }
+        virtual size_t request_memory(size_t, bool) override {
+            if (called) {
+                return 0;
+            }
+            // Let the thread use up what is left, and wait.  If it starts to
+            // wait only after this returns 0, OSv takes that for the end.
+            pause_ms(200);
+            called = true;
+            for (auto &b : blocks) {
+                free(b);
+            }
+            return sizeof(blocks) / sizeof(*blocks) * MB;
+        }
+        void *blocks[128];
+        std::atomic<bool> called{false};
+    };
+    auto s = new test_shrinker;
+    finish(start_clone([s] {
+        on_own_stack([s] {
+            void *all = nullptr;
+            while (!s->called) {
+                auto p = static_cast<void **>(malloc(MB));
+                *p = all;
+                all = p;
+            }
+            while (all) {
+                auto p = static_cast<void **>(all);
+                all = *p;
+                free(p);
+            }
+        });
+    }));
+    s->deactivate_shrinker();
+    printf("PASS: a thread waits for memory\n");
+}
+
 static const struct {
     const char *name;
     void (*run)(result &r);
@@ -275,12 +479,17 @@ static const struct {
     {"memory", [] (result &) { test_memory(); }},
     {"kernel-memory", test_kernel_memory},
     {"library", test_library},
+    {"waits", [] (result &) { test_waits(); }},
+    {"timers", [] (result &) { test_timers(); }},
+    {"rcu-defer", [] (result &) { test_rcu_defer(); }},
+    {"reclaimer", [] (result &) { test_reclaimer(); }},
 };
 
 // Runs all tests, or the one that the argument names.
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    only = argc > 2 ? argv[2] : nullptr;
     for (auto &t : tests) {
         if (argc < 2 || !strcmp(argv[1], t.name)) {
             // malloc() memory is the same in every address space.
