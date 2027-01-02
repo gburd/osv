@@ -149,6 +149,8 @@ struct address_space {
     rwlock_t *ranges_mutex;
     // The entry that points to the top-level table.
     pt_element<4> *top;
+    // The CPUs that may hold TLB entries of this address space.
+    std::atomic<u64> cpu_mask[sched::max_cpus / 64] = {};
 
     // What a child owns, and the members above point to.
     std::unique_ptr<vma_range_set_type> owned_ranges;
@@ -208,6 +210,11 @@ pt_element<4> *current_pt_root()
     // Address space 0's constructor may not have run yet.
     auto as = current_address_space();
     return as == &kernel_as ? kernel_pml4() : as->top;
+}
+
+std::atomic<u64> *as_cpu_mask(address_space *as)
+{
+    return as->cpu_mask;
 }
 
 // The mappings of the current thread's address space.

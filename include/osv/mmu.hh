@@ -419,6 +419,16 @@ address_space *current_address_space();
 
 // The physical address of an address space's top-level page table.
 phys pt_root_phys(address_space *as);
+
+// Flush the entries for [va, va + len) of @as on every CPU that can hold any.
+void flush_tlb_as(address_space *as, uintptr_t va, size_t len);
+
+// Bit N is set while CPU N may hold TLB entries of @as.
+std::atomic<u64> *as_cpu_mask(address_space *as);
+
+// The context switch calls this on @cpu right before it loads the page tables
+// of @as.
+void note_as_loaded(address_space *as, unsigned cpu);
 #endif
 
 std::string procfs_maps();
