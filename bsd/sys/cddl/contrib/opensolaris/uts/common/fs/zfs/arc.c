@@ -1859,6 +1859,11 @@ arc_buf_size(arc_buf_t *buf)
 }
 
 /*
+ * Set while arc_lowmem() also evicts recently prefetched buffers.
+ */
+static boolean_t arc_evict_young = B_FALSE;
+
+/*
  * Evict buffers from list until we've removed the specified number of
  * bytes.  Move the removed buffers to the appropriate evict state.
  * If the recycle flag is set, then attempt to "recycle" a buffer:
@@ -1922,7 +1927,8 @@ evict_start:
 		/* prefetch buffers have a minimum lifespan */
 		if (HDR_IO_IN_PROGRESS(ab) ||
 		    (spa && ab->b_spa != spa) ||
-		    (ab->b_flags & (ARC_PREFETCH|ARC_INDIRECT) &&
+		    (!arc_evict_young &&
+		    ab->b_flags & (ARC_PREFETCH|ARC_INDIRECT) &&
 		    ddi_get_lbolt() - ab->b_arc_access <
 		    arc_min_prefetch_lifespan)) {
 			skipped++;
@@ -1998,7 +2004,16 @@ evict_start:
 				mutex_exit(evicted_lock);
 				mutex_exit(lock);
 				idx  = ((idx + 1) & (list_count - 1));
-				count++;
+				/*
+				 * "count" limits the lists in a row that we
+				 * scan to their end, and we didn't scan this
+				 * one to its end, so restart it. Counting
+				 * these moves, one after each evicted buffer,
+				 * would make us give up at the first empty
+				 * list. These moves end because every buffer
+				 * we look at decreases bytes_remaining.
+				 */
+				count = 0;
 				goto evict_start;
 			}
 		} else {
@@ -3884,15 +3899,35 @@ static kmutex_t arc_lowmem_lock;
 #ifdef _KERNEL
 static eventhandler_tag arc_event_lowmem = NULL;
 
+/*
+ * With howto != 0, evict up to 16 MB, including buffers that were prefetched
+ * less than arc_min_prefetch_lifespan ago.  The shrinker asks for this when a
+ * thread waits for memory and nothing else can be evicted.
+ */
 size_t
-arc_lowmem(void *arg __bsd_unused2, int howto __bsd_unused2)
+arc_lowmem(void *arg __bsd_unused2, int howto)
 {
 	uint64_t old_arcsize, new_arcsize;
 	size_t freed = 0;
 
+	if (howto != 0) {
+		arc_evict_young = B_TRUE;
+		freed = arc_sized_adjust(16 << 20);
+		arc_evict_young = B_FALSE;
+		return (freed);
+	}
+
 	/* Serialize access via arc_lowmem_lock. */
 	mutex_enter(&arc_lowmem_lock);
-	mutex_enter(&arc_reclaim_thr_lock);
+	/*
+	 * The ARC reclaim thread may hold this lock while it waits for a hash
+	 * lock, and the owner of the hash lock may wait for the memory that
+	 * our caller is about to free.  So do not wait for the lock.
+	 */
+	if (!mutex_tryenter(&arc_reclaim_thr_lock)) {
+		mutex_exit(&arc_lowmem_lock);
+		return 0;
+	}
 	old_arcsize = arc_size;
 	needfree = 1;
 	cv_signal(&arc_reclaim_thr_cv);
@@ -3903,8 +3938,13 @@ arc_lowmem(void *arg __bsd_unused2, int howto __bsd_unused2)
 	 * with ARC reclaim thread.
 	 */
 	if (curproc == pageproc) {
-		while (needfree)
-			msleep(&needfree, &arc_reclaim_thr_lock, 0, "zfs:lowmem", 0);
+		/*
+		 * For the same reason, wait for a limited time only, and do
+		 * not take the lock again (PDROP).
+		 */
+		msleep(&needfree, &arc_reclaim_thr_lock, PDROP, "zfs:lowmem", hz);
+	} else {
+		mutex_exit(&arc_reclaim_thr_lock);
 	}
 
 	new_arcsize = arc_size;
@@ -3912,7 +3952,6 @@ arc_lowmem(void *arg __bsd_unused2, int howto __bsd_unused2)
 	if (old_arcsize > new_arcsize) {
 		freed = old_arcsize - new_arcsize;
 	}
-	mutex_exit(&arc_reclaim_thr_lock);
 	mutex_exit(&arc_lowmem_lock);
 
 	return freed;
